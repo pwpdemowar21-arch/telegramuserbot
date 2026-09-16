@@ -1,0 +1,14 @@
+# Ignore other projects
+Deepbotprojectbot/
+telegram-file-bot/
+telegram-movie-bot/
+telegram-music-bot/
+
+# Secrets
+config.py
+*.session
+
+# Python
+__pycache__/
+*.pyc
+.env
