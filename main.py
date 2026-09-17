@@ -1,6 +1,14 @@
 import os
 import re
 import asyncio
+
+# Fix for Python 3.14: Pyrogram needs an event loop before import
+try:
+    asyncio.get_event_loop()
+except RuntimeError:
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+
 import logging
 import traceback
 from flask import Flask
