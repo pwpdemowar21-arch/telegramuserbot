@@ -78,10 +78,10 @@ def is_media_link(url):
 
 
 def parse_tg_link(url):
-    match = re.search(r't\.me/([^/]+)/(\d+)', url)
+    match = re.search(r't\.me/c/(\d+)/(\d+)', url)
     if match:
         return match.group(1), int(match.group(2))
-    match = re.search(r't\.me/c/(\d+)/(\d+)', url)
+    match = re.search(r't\.me/([^/]+)/(\d+)', url)
     if match:
         return match.group(1), int(match.group(2))
     return None, None
