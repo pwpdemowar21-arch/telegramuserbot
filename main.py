@@ -161,6 +161,42 @@ async def help_cmd(client, message: Message):
     )
 
 
+def get_origin(msg):
+    try:
+        origin = msg.forward_origin
+        if origin and hasattr(origin, "chat") and hasattr(origin, "message_id"):
+            return origin.chat.id, origin.message_id
+    except Exception:
+        pass
+    if getattr(msg, "forward_from_chat", None) and getattr(msg, "forward_from_message_id", None):
+        return msg.forward_from_chat.id, msg.forward_from_message_id
+    return None, None
+
+
+async def copy_with_fallback(msg, user_id):
+    errors = []
+    try:
+        await msg.copy(chat_id=user_id)
+        return True, errors
+    except Exception as e:
+        errors.append(str(e))
+        logger.error(f"Copy failed: {e}")
+
+    if hasattr(msg, "_client"):
+        orig_chat, orig_msg_id = get_origin(msg)
+        if orig_chat and orig_msg_id:
+            try:
+                orig_msg = await msg._client.get_messages(orig_chat, message_ids=orig_msg_id)
+                if orig_msg and orig_msg.id:
+                    await orig_msg.copy(chat_id=user_id)
+                    return True, errors
+            except Exception as e:
+                errors.append(str(e))
+                logger.error(f"Original copy failed: {e}")
+
+    return False, errors
+
+
 @app.on_message(filters.text & ~filters.command(["start", "help"]))
 async def handle_message(client, message: Message):
     user_id = message.from_user.id
@@ -229,19 +265,22 @@ async def handle_message(client, message: Message):
 
     forwarded = 0
     failed_forward = 0
+    copy_errors = []
     for msg in found_media:
-        try:
-            await msg.copy(chat_id=message.from_user.id)
+        ok, errs = await copy_with_fallback(msg, message.from_user.id)
+        if ok:
             forwarded += 1
-        except Exception as e:
+        else:
             failed_forward += 1
-            logger.error(f"Forward မအောင်မြင်: {e}")
+            copy_errors.extend(errs)
 
     parts = []
     if forwarded:
         parts.append(f"🎬 Movie {forwarded} ခု ပို့လိုက်ပြီ!")
     if failed_forward:
-        parts.append(f"❌ {failed_forward} ခု copy မရဘူး (forward ပိတ်ထားလို့ ဖြစ်နိုင်တယ်)")
+        parts.append(f"❌ {failed_forward} ခု copy မရဘူး")
+        if copy_errors:
+            parts.append("✔ Error အသေးစိတ်:\n- " + "\n- ".join(copy_errors[:3]))
 
     if found_links:
         parts.append("\n🔗 Download links:\n")
