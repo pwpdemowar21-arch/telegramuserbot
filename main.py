@@ -2,12 +2,16 @@ import os
 import re
 import asyncio
 import logging
+import traceback
 from flask import Flask
 import threading
 from pyrogram import Client, filters
 from pyrogram.types import Message
 
-logging.basicConfig(level=logging.INFO)
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)s | %(message)s"
+)
 logger = logging.getLogger(__name__)
 
 API_ID = int(os.environ.get("API_ID", 0))
@@ -17,8 +21,20 @@ SESSION_STRING = os.environ.get("SESSION_STRING", "")
 raw_users = os.environ.get("ALLOWED_USERS", "")
 ALLOWED_USERS = [int(u.strip()) for u in raw_users.split(",") if u.strip()] if raw_users else []
 
+print("=" * 50)
+print("🎬 MOVIE BOT - STARTING (မြန်မာ)")
+print("=" * 50)
+print(f"API_ID ပါ ဒါ :  {'OK' if API_ID else 'မရှိပါ!'}")
+print(f"API_HASH ပါ ဒါ : {'OK' if API_HASH else 'မရှိပါ!'}")
+print(f"SESSION_STRING ပါ ဒါ : {'OK' if SESSION_STRING else 'မရှိပါ!'}")
+print(f"ALLOWED_USERS : {ALLOWED_USERS if ALLOWED_USERS else 'အားလုံးခွင့်ပြု'}")
+
 if not API_ID or not API_HASH or not SESSION_STRING:
-    raise ValueError("API_ID, API_HASH, SESSION_STRING must be set")
+    print("❌ ခုလို ထည့်ပါ:")
+    print("   API_ID = 123456 (မင်းရဲ့အကောင့် ID)")
+    print("   API_HASH = abcdef (မင်းရဲ့ HASH)")
+    print("   SESSION_STRING = 1BVts... (get_session.py ကရလာတဲ့ string)")
+    raise SystemExit("အရေးကြီး: API_ID, API_HASH, SESSION_STRING env vars မထည့်ရသေးပါ!")
 
 app = Client(":memory:", api_id=API_ID, api_hash=API_HASH, session_string=SESSION_STRING)
 
@@ -63,16 +79,6 @@ def parse_tg_link(url):
     return None, None
 
 
-def get_channel_messages_bot(target, message_id, limit=5):
-    try:
-        msgs = asyncio.get_event_loop().run_until_complete(
-            _get_messages(target, message_id, limit)
-        )
-        return msgs
-    except RuntimeError:
-        return []
-
-
 async def _get_messages(target, message_id, limit=5):
     messages = []
     async for msg in app.get_chat_history(target, limit=limit):
@@ -102,21 +108,31 @@ def extract_text_links(msg):
 @app.on_message(filters.command("start"))
 async def start(client, message: Message):
     await message.reply_text(
-        "🎬 Movie Link Bot\n\n"
-        "Private channel/post link ပို့ပါ\n"
-        "ငါ download links ထုတ်ပေးမယ်\n\n"
-        "Usage: https://t.me/channel/123"
+        "🎬 Movie Bot - မင်္ဂလာပါ!\n\n"
+        "⬇️ ဒီလို အသုံးပြုပါ:\n"
+        "1. Channel/group ထဲက movie post ကိုဖွင့်ပါ\n"
+        "2. ⋮ → Copy Message Link နှိပ်ပါ\n"
+        "3. ဒီကို ပြန်ပို့လိုက်ပါ\n"
+        "4. Movie ကို မင်းဆီ ပို့ပေးပါမယ် 🎬\n\n"
+        "Hilp အတွက် /help နှိပ်ပါ"
     )
 
 
 @app.on_message(filters.command("help"))
 async def help_cmd(client, message: Message):
     await message.reply_text(
-        "📌 How to use:\n\n"
-        "1. Private channel/discussion ထဲက post link ကူးပါ\n"
-        "2. Bot ဆီပို့ပါ\n"
-        "3. Movie ကို မင်းဆီ forward ပို့ပေးမယ် + download links တွေပါ ထုတ်ပေးမယ်\n\n"
-        "⚠️ Note: Bot account က channel ထဲ ဝင်ထားရမယ်"
+        "📖 အသုံးပြုနည်း:\n\n"
+        "⬇️ Post link ပို့ပုံ:\n"
+        "• Channel ထဲက movie post ကိုဖွင့်ပါ\n"
+        "• ⋮ (3 dots) → Copy Message Link\n"
+        "• ဒီကို Paste ပြီး ပို့ပါ\n\n"
+        "ကိုယ့်ဘာသာ ရမယ့်အရာ:\n"
+        "• Movie/Video ကို မင်းဆီ forward ပို့ပေးမယ် 🎬\n"
+        "• Download links ရှိရင် ထုတ်ပေးမယ် 🔗\n\n"
+        "⚠️ မှတ်ချက်:\n"
+        "• Account က channel ထဲ member ဖြစ်နေရမယ်\n"
+        "• Forward ပိတ်ထား post ဆို video copy လို့မရဘူး\n"
+        "• Link ထည့်ထားရင်တော့ link ရလာမယ်"
     )
 
 
@@ -125,17 +141,17 @@ async def handle_message(client, message: Message):
     user_id = message.from_user.id
 
     if ALLOWED_USERS and user_id not in ALLOWED_USERS:
-        await message.reply_text("❌ Access denied.")
+        await message.reply_text("❌ ဒီ bot ကို သုံးခွင့်မရှိပါ။")
         return
 
     text = message.text
     links = extract_links(text)
 
     if not links:
-        await message.reply_text("Link မတွေ့ဘူး။ Post link ထည့်ပါ။")
+        await message.reply_text("🔗 Link မတွေ့ဘူး။ Movie post link ပို့ပါ။")
         return
 
-    await message.reply_text("⏳ Processing...")
+    await message.reply_text("⏳ ရှာနေပါပြီ... ခဏစောင့်ပါ")
 
     found_links = []
     found_media = []
@@ -157,66 +173,88 @@ async def handle_message(client, message: Message):
                         target = int(channel)
                         await client.get_chat(target)
                     except Exception as e:
-                        logger.error(f"Chat not found: {e}")
+                        logger.error(f"Chat ရှာမတွေ့: {e}")
                         continue
 
-                msgs = await _get_messages(target, msg_id, limit=5)
-                for msg in msgs:
-                    if msg.id < msg_id - 5:
-                        continue
-                    msg_links = extract_text_links(msg)
-                    for l in msg_links:
-                        if is_media_link(l):
-                            found_links.append(l)
-
-                    if msg.media:
-                        found_media.append(msg)
+                try:
+                    msgs = await _get_messages(target, msg_id, limit=5)
+                    for msg in msgs:
+                        if msg.id < msg_id - 5:
+                            continue
+                        msg_links = extract_text_links(msg)
+                        for l in msg_links:
+                            if is_media_link(l):
+                                found_links.append(l)
+                        if msg.media:
+                            found_media.append(msg)
+                except Exception as e:
+                    logger.error(f"Message ရှာဖို့မရ: {e}")
         elif is_media_link(link):
             found_links.append(link)
 
     found_links = list(set(found_links))
 
     forwarded = 0
+    failed_forward = 0
     for msg in found_media:
         try:
             await msg.copy(chat_id=message.from_user.id)
             forwarded += 1
         except Exception as e:
-            logger.error(f"Forward failed: {e}")
+            failed_forward += 1
+            logger.error(f"Forward မအောင်မြင်: {e}")
 
-    if found_links and forwarded:
-        result = "✅ Media forwarded + Download links:\n\n"
+    parts = []
+    if forwarded:
+        parts.append(f"🎬 Movie {forwarded} ခု ပို့လိုက်ပြီ!")
+    if failed_forward:
+        parts.append(f"❌ {failed_forward} ခု copy မရဘူး (forward ပိတ်ထားလို့ ဖြစ်နိုင်တယ်)")
+
+    if found_links:
+        parts.append("\n🔗 Download links:\n")
         for i, link in enumerate(found_links, 1):
-            result += f"{i}. {link}\n"
-        await message.reply_text(result)
-    elif forwarded:
-        await message.reply_text(f"✅ Movie {forwarded} ခု ပို့လိုက်ပြီ! (Download links မတွေ့ပါ)")
-    elif found_links:
-        result = "✅ Download links:\n\n"
-        for i, link in enumerate(found_links, 1):
-            result += f"{i}. {link}\n"
-        await message.reply_text(result)
+            parts.append(f"{i}. {link}")
+
+    if parts:
+        await message.reply_text("\n".join(parts))
     else:
         await message.reply_text(
-            "❌ Download links ရှာမတွေ့ဘူး\n\n"
-            "Possible reasons:\n"
-            "1. Bot account channel ထဲ မဝင်ရသေးဘူး\n"
-            "2. Link မှားနေတယ်\n"
-            "3. Post ထဲမှာ download link မပါဘူး"
+            "❌ ဘာမှ မတွေ့ဘူး\n\n"
+            "ဖြစ်နိုင်တဲ့ အကြောင်းရင်းတွေ:\n"
+            "1️⃣ Account က channel ထဲ မဝင်ရသေးဘူး\n"
+            "2️⃣ Link မှားနေတယ်\n"
+            "3️⃣ Forward/copy ပိတ်ထားတဲ့ post\n"
+            "4️⃣ Post ထဲမှာ link မပါဘူး"
         )
+
+
+@app.on_error()
+async def pyrogram_error(client, update, error):
+    logger.error(f"Pyrogram Error: {error}")
 
 
 def run_web():
     port = int(os.environ.get("PORT", 10000))
-    web.run(host="0.0.0.0", port=port)
+    print(f"🌐 Web server စတင်နေပြီ (port {port})")
+    try:
+        web.run(host="0.0.0.0", port=port)
+    except Exception as e:
+        print(f"🌐 Web server error: {e}")
 
 
 def run_bot():
-    print("Starting userbot...")
-    app.run()
+    print("🤖 Bot log in လုပ်နေပါပြီ...")
+    try:
+        app.run()
+    except Exception:
+        print("=" * 50)
+        print("❌ BOT START မအောင်မြင်ပါ! Error ဒီမှာ:\n")
+        traceback.print_exc()
+        print("=" * 50)
 
 
 if __name__ == "__main__":
+    print("🔄 Bot စတင်နေပါပြီ...")
     t = threading.Thread(target=run_web, daemon=True)
     t.start()
     run_bot()
