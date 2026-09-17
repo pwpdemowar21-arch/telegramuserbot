@@ -173,10 +173,58 @@ def get_origin(msg):
     return None, None
 
 
+async def copy_media_with_name(msg, user_id):
+    client = msg._client
+    caption = msg.caption or ""
+
+    if msg.document:
+        await client.send_document(
+            user_id,
+            msg.document.file_id,
+            file_name=msg.document.file_name,
+            caption=caption,
+        )
+        return True
+    if msg.video:
+        await client.send_video(
+            user_id,
+            msg.video.file_id,
+            file_name=msg.video.file_name,
+            caption=caption,
+        )
+        return True
+    if msg.audio:
+        await client.send_audio(
+            user_id,
+            msg.audio.file_id,
+            file_name=msg.audio.file_name,
+            caption=caption,
+        )
+        return True
+    if msg.animation:
+        await client.send_animation(
+            user_id,
+            msg.animation.file_id,
+            caption=caption,
+        )
+        return True
+    if msg.voice:
+        await client.send_voice(user_id, msg.voice.file_id, caption=caption)
+        return True
+    if msg.video_note:
+        await client.send_video_note(user_id, msg.video_note.file_id)
+        return True
+    if msg.photo:
+        await client.send_photo(user_id, msg.photo.file_id, caption=caption)
+        return True
+    await msg.copy(chat_id=user_id)
+    return True
+
+
 async def copy_with_fallback(msg, user_id):
     errors = []
     try:
-        await msg.copy(chat_id=user_id)
+        await copy_media_with_name(msg, user_id)
         return True, errors
     except Exception as e:
         errors.append(str(e))
@@ -188,7 +236,7 @@ async def copy_with_fallback(msg, user_id):
             try:
                 orig_msg = await msg._client.get_messages(orig_chat, message_ids=orig_msg_id)
                 if orig_msg and orig_msg.id:
-                    await orig_msg.copy(chat_id=user_id)
+                    await copy_media_with_name(orig_msg, user_id)
                     return True, errors
             except Exception as e:
                 errors.append(str(e))
