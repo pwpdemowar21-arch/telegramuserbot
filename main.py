@@ -115,7 +115,7 @@ async def help_cmd(client, message: Message):
         "📌 How to use:\n\n"
         "1. Private channel/discussion ထဲက post link ကူးပါ\n"
         "2. Bot ဆီပို့ပါ\n"
-        "3. Bot က download links ထုတ်ပေးမယ်\n\n"
+        "3. Movie ကို မင်းဆီ forward ပို့ပေးမယ် + download links တွေပါ ထုတ်ပေးမယ်\n\n"
         "⚠️ Note: Bot account က channel ထဲ ဝင်ထားရမယ်"
     )
 
@@ -138,6 +138,7 @@ async def handle_message(client, message: Message):
     await message.reply_text("⏳ Processing...")
 
     found_links = []
+    found_media = []
 
     for link in links:
         if "t.me" in link:
@@ -169,14 +170,28 @@ async def handle_message(client, message: Message):
                             found_links.append(l)
 
                     if msg.media:
-                        if hasattr(msg.media, 'file_id'):
-                            found_links.append(f"[Media] {msg.media.file_id[:20]}...")
+                        found_media.append(msg)
         elif is_media_link(link):
             found_links.append(link)
 
     found_links = list(set(found_links))
 
-    if found_links:
+    forwarded = 0
+    for msg in found_media:
+        try:
+            await msg.copy(chat_id=message.from_user.id)
+            forwarded += 1
+        except Exception as e:
+            logger.error(f"Forward failed: {e}")
+
+    if found_links and forwarded:
+        result = "✅ Media forwarded + Download links:\n\n"
+        for i, link in enumerate(found_links, 1):
+            result += f"{i}. {link}\n"
+        await message.reply_text(result)
+    elif forwarded:
+        await message.reply_text(f"✅ Movie {forwarded} ခု ပို့လိုက်ပြီ! (Download links မတွေ့ပါ)")
+    elif found_links:
         result = "✅ Download links:\n\n"
         for i, link in enumerate(found_links, 1):
             result += f"{i}. {link}\n"
