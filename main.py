@@ -236,11 +236,6 @@ async def handle_message(client, message: Message):
         )
 
 
-@app.on_error()
-async def pyrogram_error(client, update, error):
-    logger.error(f"Pyrogram Error: {error}")
-
-
 def run_web():
     port = int(os.environ.get("PORT", 10000))
     print(f"🌐 Web server စတင်နေပြီ (port {port})")
