@@ -89,11 +89,28 @@ def parse_tg_link(url):
 
 async def _get_messages(target, message_id, limit=5):
     messages = []
-    async for msg in app.get_chat_history(target, limit=limit):
-        if msg.id >= message_id:
+    try:
+        msg = await app.get_messages(target, message_ids=message_id)
+        if msg and msg.id:
             messages.append(msg)
-        if msg.id < message_id - limit:
-            break
+            if getattr(msg, "media_group_id", None):
+                try:
+                    group = await app.get_media_group(target, message_id)
+                    for m in group:
+                        if m.id not in [x.id for x in messages]:
+                            messages.append(m)
+                except Exception as e:
+                    logger.error(f"Media group ရှာမရ: {e}")
+    except Exception as e:
+        logger.error(f"get_messages error: {e}")
+    if not messages:
+        try:
+            async for m in app.get_chat_history(target, offset_id=message_id + 1, limit=limit * 2):
+                if m.id < message_id - limit:
+                    break
+                messages.append(m)
+        except Exception as e:
+            logger.error(f"History error: {e}")
     return messages
 
 
@@ -163,12 +180,14 @@ async def handle_message(client, message: Message):
 
     found_links = []
     found_media = []
+    chat_errors = []
 
     for link in links:
-        if "t.me" in link:
+        if "t.me" in link or "telegram.me" in link:
             channel, msg_id = parse_tg_link(link)
             if channel and msg_id:
                 target = None
+                chat_ok = False
                 try:
                     if channel.isdigit():
                         target = int(f"-100{channel}")
@@ -176,27 +195,33 @@ async def handle_message(client, message: Message):
                     else:
                         target = channel
                         await client.get_chat(target)
+                    chat_ok = True
                 except Exception:
+                    pass
+                if not chat_ok:
                     try:
                         target = int(channel)
                         await client.get_chat(target)
+                        chat_ok = True
                     except Exception as e:
-                        logger.error(f"Chat ရှာမတွေ့: {e}")
+                        chat_errors.append(f"Channel/Group ({channel}) ဝင်လို့မရ: {e}")
+                        logger.error(f"Chat not found: {e}")
                         continue
 
                 try:
                     msgs = await _get_messages(target, msg_id, limit=5)
-                    for msg in msgs:
-                        if msg.id < msg_id - 5:
-                            continue
-                        msg_links = extract_text_links(msg)
-                        for l in msg_links:
-                            if is_media_link(l):
-                                found_links.append(l)
-                        if msg.media:
-                            found_media.append(msg)
                 except Exception as e:
+                    chat_errors.append(f"Message ရှာဖို့မရ: {e}")
                     logger.error(f"Message ရှာဖို့မရ: {e}")
+                    continue
+
+                for msg in msgs:
+                    msg_links = extract_text_links(msg)
+                    for l in msg_links:
+                        if is_media_link(l):
+                            found_links.append(l)
+                    if msg.media:
+                        found_media.append(msg)
         elif is_media_link(link):
             found_links.append(link)
 
@@ -225,6 +250,12 @@ async def handle_message(client, message: Message):
 
     if parts:
         await message.reply_text("\n".join(parts))
+    elif chat_errors:
+        await message.reply_text(
+            "❌ Channel/Group ထဲဝင်လို့မရဘူး\n\n"
+            + "\n".join(chat_errors)
+            + "\n\n💡 ဖြေရှင်းနည်း: မင်း account က အဲ့ channel/group ထဲ member ဖြစ်နေလား အရင်စစ်ပါ။"
+        )
     else:
         await message.reply_text(
             "❌ ဘာမှ မတွေ့ဘူး\n\n"
