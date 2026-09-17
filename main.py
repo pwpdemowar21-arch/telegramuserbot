@@ -177,19 +177,13 @@ async def copy_media_with_name(msg, user_id):
     client = msg._client
     caption = msg.caption or ""
 
-    if msg.document:
+    if msg.document or msg.video:
+        file = msg.document or msg.video
+        name = file.file_name or "movie.mp4"
         await client.send_document(
             user_id,
-            msg.document.file_id,
-            file_name=msg.document.file_name,
-            caption=caption,
-        )
-        return True
-    if msg.video:
-        await client.send_video(
-            user_id,
-            msg.video.file_id,
-            file_name=msg.video.file_name,
+            file.file_id,
+            file_name=name,
             caption=caption,
         )
         return True
@@ -247,6 +241,8 @@ async def copy_with_fallback(msg, user_id):
 
 @app.on_message(filters.text & ~filters.command(["start", "help"]))
 async def handle_message(client, message: Message):
+    if message.chat.id != message.from_user.id:
+        return
     user_id = message.from_user.id
 
     if ALLOWED_USERS and user_id not in ALLOWED_USERS:
