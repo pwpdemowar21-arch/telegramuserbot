@@ -169,7 +169,8 @@ HELP_TEXT = (
     "• Links ပါလာရင် bot က ဖျက်ပြီး စင်တဲ့ post အဖြစ် သိမ်းပေးမယ်\n\n"
     "🔍 **Group ထဲကလူတွေ:**\n"
     "• `movie <နာမည်>` ရိုက်ပြီး ရှာနိုင်ပါတယ်\n"
-    "• ဇာတ်ကားနာမည် အတိအကျ ရိုက်ရင်လည်း ရပါတယ်\n\n"
+    "• ဇာတ်ကားနာမည် အတိအကျ ရိုက်ရင်လည်း ရပါတယ်\n"
+    "• ⛔ Group ထဲ links ပို့ရင် bot က ဖျက်ပါတယ်\n\n"
     "📊 /stats - သိမ်းထားတဲ့ movie အရေအတွက်"
 )
 
@@ -242,10 +243,33 @@ async def handle_channel_post(_, message: Message):
 
 @app.on_message(
     filters.chat(GROUPS)
-    & filters.text
+    & (filters.text | filters.media)
     & ~filters.command(["start", "help", "stats", "count"])
 )
-async def group_search(_, message: Message):
+async def group_handler(_, message: Message):
+    is_admin = bool(
+        message.from_user and message.from_user.id in ALLOWED_USERS
+    )
+
+    if not is_admin:
+        text = message.text or message.caption or ""
+        if has_url(text):
+            deleting = True
+            try:
+                await message.delete()
+            except Exception as e:
+                deleting = False
+                logger.error(f"link delete: {e}")
+            try:
+                warn = "⛔ Group ထဲမှာ links ပို့လို့မရပါဘူး!"
+                if deleting:
+                    await message.reply_text(warn)
+                else:
+                    await app.send_message(message.chat.id, warn)
+            except Exception as e:
+                logger.error(f"warn send: {e}")
+            return
+
     text = (message.text or "").strip()
     if not text or len(text) > 100:
         return
