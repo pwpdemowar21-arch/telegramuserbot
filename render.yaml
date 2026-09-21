@@ -1,6 +1,6 @@
 services:
   - type: worker
-    name: movie-link-bot
+    name: movie-filter-bot
     runtime: python
     plan: free
     buildCommand: pip install -r requirements.txt
@@ -11,4 +11,10 @@ services:
       - key: API_HASH
         sync: false
       - key: SESSION_STRING
+        sync: false
+      - key: FILTER_CHANNEL
+        sync: false
+      - key: GROUPS
+        sync: false
+      - key: ALLOWED_USERS
         sync: false

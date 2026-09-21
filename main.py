@@ -1,6 +1,11 @@
+import asyncio
+import json
+import logging
 import os
 import re
-import asyncio
+import sys
+import threading
+import time
 
 # Fix for Python 3.14: Pyrogram needs an event loop before import
 try:
@@ -9,369 +14,321 @@ except RuntimeError:
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
 
-import logging
-import traceback
-from flask import Flask
-import threading
 from pyrogram import Client, filters
 from pyrogram.types import Message
 
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s | %(levelname)s | %(message)s"
+    format="%(asctime)s %(levelname)s %(name)s %(message)s",
 )
 logger = logging.getLogger(__name__)
 
-API_ID = int(os.environ.get("API_ID", 0))
+API_ID = int(os.environ.get("API_ID", 0) or 0)
 API_HASH = os.environ.get("API_HASH", "")
 SESSION_STRING = os.environ.get("SESSION_STRING", "")
+ALLOWED_USERS = [
+    int(x)
+    for x in os.environ.get("ALLOWED_USERS", "").split(",")
+    if x.strip().isdigit()
+]
 
-raw_users = os.environ.get("ALLOWED_USERS", "")
-ALLOWED_USERS = [int(u.strip()) for u in raw_users.split(",") if u.strip()] if raw_users else []
+FILTER_CHANNEL = os.environ.get("FILTER_CHANNEL", "").strip()
+GROUPS = [g.strip() for g in os.environ.get("GROUPS", "").split(",") if g.strip()]
+DATA_FILE = os.environ.get("DATA_FILE", "filters.json")
 
-print("=" * 50)
-print("🎬 MOVIE BOT - STARTING (မြန်မာ)")
-print("=" * 50)
-print(f"API_ID ပါ ဒါ :  {'OK' if API_ID else 'မရှိပါ!'}")
-print(f"API_HASH ပါ ဒါ : {'OK' if API_HASH else 'မရှိပါ!'}")
-print(f"SESSION_STRING ပါ ဒါ : {'OK' if SESSION_STRING else 'မရှိပါ!'}")
-print(f"ALLOWED_USERS : {ALLOWED_USERS if ALLOWED_USERS else 'အားလုံးခွင့်ပြု'}")
+URL_PATTERN = re.compile(r"(?:https?://|www\.|t\.me/)\S+", re.IGNORECASE)
+SEARCH_PREFIX = re.compile(r"^(?:/|!)?movie\s+(.+)$", re.IGNORECASE)
 
-if not API_ID or not API_HASH or not SESSION_STRING:
-    print("❌ ခုလို ထည့်ပါ:")
-    print("   API_ID = 123456 (မင်းရဲ့အကောင့် ID)")
-    print("   API_HASH = abcdef (မင်းရဲ့ HASH)")
-    print("   SESSION_STRING = 1BVts... (get_session.py ကရလာတဲ့ string)")
-    raise SystemExit("အရေးကြီး: API_ID, API_HASH, SESSION_STRING env vars မထည့်ရသေးပါ!")
-
-app = Client(":memory:", api_id=API_ID, api_hash=API_HASH, session_string=SESSION_STRING)
-
-web = Flask(__name__)
-
-@web.route("/")
-def index():
-    return "Bot is running 24/7..."
-
-@web.route("/health")
-def health():
-    return "OK"
-
-def extract_links(text):
-    if not text:
-        return []
-    patterns = [
-        r'https?://[^\s<>"]+',
-        r'www\.[^\s<>"]+',
-    ]
-    links = []
-    for pattern in patterns:
-        links.extend(re.findall(pattern, text))
-    return list(set(links))
+app = Client(
+    "movie_filter_bot_session",
+    api_id=API_ID,
+    api_hash=API_HASH,
+    session_string=SESSION_STRING,
+    in_memory=True,
+)
 
 
-def is_media_link(url):
-    media_ext = ['.mp4', '.mkv', '.avi', '.mov', '.mp3', '.zip', '.rar']
-    download_kw = ['download', 'dl', 'mega', 'drive', 'mediafire', 'terabox',
-                    'gofile', 'streamtape', 'pixeldrain', 'streamable']
-    url_lower = url.lower()
-    return any(ext in url_lower for ext in media_ext) or any(kw in url_lower for kw in download_kw)
-
-
-def parse_tg_link(url):
-    match = re.search(r't\.me/c/(\d+)/(\d+)', url)
-    if match:
-        return match.group(1), int(match.group(2))
-    match = re.search(r't\.me/([^/]+)/(\d+)', url)
-    if match:
-        return match.group(1), int(match.group(2))
-    return None, None
-
-
-async def _get_messages(target, message_id, limit=5):
-    messages = []
+def load_filters():
     try:
-        msg = await app.get_messages(target, message_ids=message_id)
-        if msg and msg.id:
-            messages.append(msg)
-            if getattr(msg, "media_group_id", None):
-                try:
-                    group = await app.get_media_group(target, message_id)
-                    for m in group:
-                        if m.id not in [x.id for x in messages]:
-                            messages.append(m)
-                except Exception as e:
-                    logger.error(f"Media group ရှာမရ: {e}")
-    except Exception as e:
-        logger.error(f"get_messages error: {e}")
-    if not messages:
-        try:
-            async for m in app.get_chat_history(target, offset_id=message_id + 1, limit=limit * 2):
-                if m.id < message_id - limit:
-                    break
-                messages.append(m)
-        except Exception as e:
-            logger.error(f"History error: {e}")
-    return messages
-
-
-def extract_text_links(msg):
-    links = []
-    text = msg.text or msg.caption or ""
-    links.extend(extract_links(text))
-
-    if msg.entities:
-        for entity in msg.entities:
-            if entity.type == "url":
-                url = text[entity.offset:entity.offset + entity.length]
-                links.append(url)
-            elif entity.type == "text_link":
-                links.append(entity.url)
-
-    return list(set(links))
-
-
-@app.on_message(filters.command("start"))
-async def start(client, message: Message):
-    await message.reply_text(
-        "🎬 Movie Bot - မင်္ဂလာပါ!\n\n"
-        "⬇️ ဒီလို အသုံးပြုပါ:\n"
-        "1. Channel/group ထဲက movie post ကိုဖွင့်ပါ\n"
-        "2. ⋮ → Copy Message Link နှိပ်ပါ\n"
-        "3. ဒီကို ပြန်ပို့လိုက်ပါ\n"
-        "4. Movie ကို မင်းဆီ ပို့ပေးပါမယ် 🎬\n\n"
-        "Hilp အတွက် /help နှိပ်ပါ"
-    )
-
-
-@app.on_message(filters.command("help"))
-async def help_cmd(client, message: Message):
-    await message.reply_text(
-        "📖 အသုံးပြုနည်း:\n\n"
-        "⬇️ Post link ပို့ပုံ:\n"
-        "• Channel ထဲက movie post ကိုဖွင့်ပါ\n"
-        "• ⋮ (3 dots) → Copy Message Link\n"
-        "• ဒီကို Paste ပြီး ပို့ပါ\n\n"
-        "ကိုယ့်ဘာသာ ရမယ့်အရာ:\n"
-        "• Movie/Video ကို မင်းဆီ forward ပို့ပေးမယ် 🎬\n"
-        "• Download links ရှိရင် ထုတ်ပေးမယ် 🔗\n\n"
-        "⚠️ မှတ်ချက်:\n"
-        "• Account က channel ထဲ member ဖြစ်နေရမယ်\n"
-        "• Forward ပိတ်ထား post ဆို video copy လို့မရဘူး\n"
-        "• Link ထည့်ထားရင်တော့ link ရလာမယ်"
-    )
-
-
-def get_origin(msg):
-    try:
-        origin = msg.forward_origin
-        if origin and hasattr(origin, "chat") and hasattr(origin, "message_id"):
-            return origin.chat.id, origin.message_id
+        with open(DATA_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict) and "movies" in data:
+            return data
+        return {"movies": []}
     except Exception:
-        pass
-    if getattr(msg, "forward_from_chat", None) and getattr(msg, "forward_from_message_id", None):
-        return msg.forward_from_chat.id, msg.forward_from_message_id
-    return None, None
+        return {"movies": []}
 
 
-async def copy_media_with_name(msg, user_id):
-    client = msg._client
-    caption = msg.caption or ""
+def save_filters(data):
+    try:
+        with open(DATA_FILE, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        logger.error(f"save_filters: {e}")
 
-    if msg.document or msg.video:
-        file = msg.document or msg.video
-        name = file.file_name or "movie.mp4"
-        await client.send_document(
-            user_id,
-            file.file_id,
-            file_name=name,
-            caption=caption,
-        )
-        return True
-    if msg.audio:
-        await client.send_audio(
-            user_id,
-            msg.audio.file_id,
-            file_name=msg.audio.file_name,
-            caption=caption,
-        )
-        return True
-    if msg.animation:
-        await client.send_animation(
-            user_id,
-            msg.animation.file_id,
-            caption=caption,
-        )
-        return True
-    if msg.voice:
-        await client.send_voice(user_id, msg.voice.file_id, caption=caption)
-        return True
-    if msg.video_note:
-        await client.send_video_note(user_id, msg.video_note.file_id)
-        return True
-    if msg.photo:
-        await client.send_photo(user_id, msg.photo.file_id, caption=caption)
-        return True
-    await msg.copy(chat_id=user_id)
+
+def has_url(text):
+    return bool(text) and bool(URL_PATTERN.search(text))
+
+
+def clean_text(text):
+    if not text:
+        return ""
+    cleaned = URL_PATTERN.sub("", text)
+    cleaned = re.sub(r"[ \t]+", " ", cleaned)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    return cleaned.strip()
+
+
+def movie_title(message):
+    text = message.caption or message.text or ""
+    lines = [line.strip() for line in text.strip().splitlines() if line.strip()]
+    if lines:
+        return lines[0]
+    for attr in ("document", "video", "audio", "animation"):
+        obj = getattr(message, attr, None)
+        if obj is not None and getattr(obj, "file_name", None):
+            return obj.file_name
+    return ""
+
+
+def channel_link(chat, msg_id):
+    chat = str(chat)
+    if chat.startswith("-100") and chat[4:].isdigit():
+        return f"https://t.me/c/{chat[4:]}/{msg_id}"
+    if chat.lstrip("-").isdigit():
+        return f"https://t.me/c/{chat.lstrip('-')}/{msg_id}"
+    return f"https://t.me/{chat}/{msg_id}"
+
+
+def index_message(data, message):
+    title = movie_title(message)
+    if not title:
+        return False
+    chat = str(message.chat.id)
+    rec = {
+        "id": message.id,
+        "chat": chat,
+        "title": title,
+        "text": message.caption or message.text or "",
+        "link": channel_link(chat, message.id),
+        "ts": time.time(),
+    }
+    data.setdefault("movies", [])
+    data["movies"] = [
+        m
+        for m in data["movies"]
+        if not (m.get("chat") == chat and m.get("id") == message.id)
+    ]
+    data["movies"].append(rec)
+    data["movies"] = data["movies"][-5000:]
+    save_filters(data)
+    logger.info(f"Indexed: {title}")
     return True
 
 
-async def copy_with_fallback(msg, user_id):
-    errors = []
-    try:
-        await copy_media_with_name(msg, user_id)
-        return True, errors
-    except Exception as e:
-        errors.append(str(e))
-        logger.error(f"Copy failed: {e}")
-
-    if hasattr(msg, "_client"):
-        orig_chat, orig_msg_id = get_origin(msg)
-        if orig_chat and orig_msg_id:
-            try:
-                orig_msg = await msg._client.get_messages(orig_chat, message_ids=orig_msg_id)
-                if orig_msg and orig_msg.id:
-                    await copy_media_with_name(orig_msg, user_id)
-                    return True, errors
-            except Exception as e:
-                errors.append(str(e))
-                logger.error(f"Original copy failed: {e}")
-
-    return False, errors
-
-
-@app.on_message(filters.text & ~filters.command(["start", "help"]))
-async def handle_message(client, message: Message):
-    if message.chat.id != message.from_user.id:
-        return
-    user_id = message.from_user.id
-
-    if ALLOWED_USERS and user_id not in ALLOWED_USERS:
-        await message.reply_text("❌ ဒီ bot ကို သုံးခွင့်မရှိပါ။")
-        return
-
-    text = message.text
-    links = extract_links(text)
-
-    if not links:
-        await message.reply_text("🔗 Link မတွေ့ဘူး။ Movie post link ပို့ပါ။")
-        return
-
-    await message.reply_text("⏳ ရှာနေပါပြီ... ခဏစောင့်ပါ")
-
-    found_links = []
-    found_media = []
-    chat_errors = []
-
-    for link in links:
-        if "t.me" in link or "telegram.me" in link:
-            channel, msg_id = parse_tg_link(link)
-            if channel and msg_id:
-                target = None
-                chat_ok = False
-                try:
-                    if channel.isdigit():
-                        target = int(f"-100{channel}")
-                        await client.get_chat(target)
-                    else:
-                        target = channel
-                        await client.get_chat(target)
-                    chat_ok = True
-                except Exception:
-                    pass
-                if not chat_ok:
-                    try:
-                        target = int(channel)
-                        await client.get_chat(target)
-                        chat_ok = True
-                    except Exception as e:
-                        chat_errors.append(f"Channel/Group ({channel}) ဝင်လို့မရ: {e}")
-                        logger.error(f"Chat not found: {e}")
-                        continue
-
-                try:
-                    msgs = await _get_messages(target, msg_id, limit=5)
-                except Exception as e:
-                    chat_errors.append(f"Message ရှာဖို့မရ: {e}")
-                    logger.error(f"Message ရှာဖို့မရ: {e}")
-                    continue
-
-                for msg in msgs:
-                    msg_links = extract_text_links(msg)
-                    for l in msg_links:
-                        if is_media_link(l):
-                            found_links.append(l)
-                    if msg.media:
-                        found_media.append(msg)
-        elif is_media_link(link):
-            found_links.append(link)
-
-    found_links = list(set(found_links))
-
-    forwarded = 0
-    failed_forward = 0
-    copy_errors = []
-    for msg in found_media:
-        ok, errs = await copy_with_fallback(msg, message.from_user.id)
-        if ok:
-            forwarded += 1
-        else:
-            failed_forward += 1
-            copy_errors.extend(errs)
-
-    parts = []
-    if forwarded:
-        parts.append(f"🎬 Movie {forwarded} ခု ပို့လိုက်ပြီ!")
-    if failed_forward:
-        parts.append(f"❌ {failed_forward} ခု copy မရဘူး")
-        if copy_errors:
-            parts.append("✔ Error အသေးစိတ်:\n- " + "\n- ".join(copy_errors[:3]))
-
-    if found_links:
-        parts.append("\n🔗 Download links:\n")
-        for i, link in enumerate(found_links, 1):
-            parts.append(f"{i}. {link}")
-
-    if parts:
-        await message.reply_text("\n".join(parts))
-    elif chat_errors:
-        await message.reply_text(
-            "❌ Channel/Group ထဲဝင်လို့မရဘူး\n\n"
-            + "\n".join(chat_errors)
-            + "\n\n💡 ဖြေရှင်းနည်း: မင်း account က အဲ့ channel/group ထဲ member ဖြစ်နေလား အရင်စစ်ပါ။"
+async def resend_clean(chat_id, message, caption):
+    if message.document:
+        await app.send_document(
+            chat_id,
+            message.document.file_id,
+            file_name=message.document.file_name,
+            caption=caption,
         )
+    elif message.video:
+        await app.send_video(
+            chat_id,
+            message.video.file_id,
+            file_name=message.video.file_name,
+            caption=caption,
+            supports_streaming=True,
+        )
+    elif message.audio:
+        await app.send_audio(
+            chat_id,
+            message.audio.file_id,
+            file_name=message.audio.file_name,
+            caption=caption,
+        )
+    elif message.photo:
+        await app.send_photo(chat_id, message.photo.file_id, caption=caption)
+    elif message.animation:
+        await app.send_animation(chat_id, message.animation.file_id, caption=caption)
+    elif message.voice:
+        await app.send_voice(chat_id, message.voice.file_id, caption=caption)
+    elif message.video_note:
+        await app.send_video_note(chat_id, message.video_note.file_id)
     else:
-        await message.reply_text(
-            "❌ ဘာမှ မတွေ့ဘူး\n\n"
-            "ဖြစ်နိုင်တဲ့ အကြောင်းရင်းတွေ:\n"
-            "1️⃣ Account က channel ထဲ မဝင်ရသေးဘူး\n"
-            "2️⃣ Link မှားနေတယ်\n"
-            "3️⃣ Forward/copy ပိတ်ထားတဲ့ post\n"
-            "4️⃣ Post ထဲမှာ link မပါဘူး"
-        )
+        await message.copy(chat_id=chat_id)
+
+
+HELP_TEXT = (
+    "🎬 Movie Filter Bot\n\n"
+    "📥 **Admin (Channel):**\n"
+    "• Movie post (ပုံ/ဗီဒီယို + စာသား) ကို channel ထဲ ပို့ပါ\n"
+    "• Links ပါလာရင် bot က ဖျက်ပြီး စင်တဲ့ post အဖြစ် သိမ်းပေးမယ်\n\n"
+    "🔍 **Group ထဲကလူတွေ:**\n"
+    "• `movie <နာမည်>` ရိုက်ပြီး ရှာနိုင်ပါတယ်\n"
+    "• ဇာတ်ကားနာမည် အတိအကျ ရိုက်ရင်လည်း ရပါတယ်\n\n"
+    "📊 /stats - သိမ်းထားတဲ့ movie အရေအတွက်"
+)
+
+
+@app.on_message(filters.command(["start", "help"]))
+async def start_help(_, message: Message):
+    await message.reply_text(HELP_TEXT)
+
+
+@app.on_message(filters.command(["stats", "count"]))
+async def stats_cmd(_, message: Message):
+    data = load_filters()
+    await message.reply_text(f"📊 သိမ်းထားတဲ့ movie ဦးရေ: **{len(data.get('movies', []))}**")
+
+
+@app.on_message(filters.chat(FILTER_CHANNEL) & filters.user(ALLOWED_USERS))
+async def handle_channel_post(_, message: Message):
+    if not (message.media or message.text):
+        return
+
+    if message.media_group_id:
+        try:
+            group = await message._client.get_media_group(message.chat.id, message.id)
+        except Exception as e:
+            logger.error(f"get_media_group: {e}")
+            return
+        first = min(group, key=lambda m: m.id)
+        if message.id != first.id:
+            return
+        texts = [m.caption or m.text or "" for m in group]
+        data = load_filters()
+        if any(has_url(t) for t in texts):
+            for m in sorted(group, key=lambda x: x.id):
+                try:
+                    await m.delete()
+                except Exception as e:
+                    logger.error(f"album delete: {e}")
+            for i, m in enumerate(sorted(group, key=lambda x: x.id)):
+                cap = clean_text(m.caption) if m.caption else None
+                if i == 0:
+                    cap = cap or None
+                try:
+                    await resend_clean(FILTER_CHANNEL, m, cap)
+                except Exception as e:
+                    logger.error(f"album repost: {e}")
+        else:
+            index_message(data, first)
+        return
+
+    data = load_filters()
+    text = message.caption or message.text or ""
+
+    if has_url(text):
+        try:
+            await message.delete()
+        except Exception as e:
+            logger.error(f"delete: {e}")
+        cap = clean_text(text)
+        try:
+            if message.media:
+                await resend_clean(FILTER_CHANNEL, message, cap or None)
+            else:
+                await app.send_message(FILTER_CHANNEL, cap)
+        except Exception as e:
+            logger.error(f"repost: {e}")
+            return
+    else:
+        index_message(data, message)
+
+
+@app.on_message(
+    filters.chat(GROUPS)
+    & filters.text
+    & ~filters.command(["start", "help", "stats", "count"])
+)
+async def group_search(_, message: Message):
+    text = (message.text or "").strip()
+    if not text or len(text) > 100:
+        return
+
+    data = load_filters()
+    movies = data.get("movies", [])
+    if not movies:
+        return
+
+    kw = None
+    m = SEARCH_PREFIX.match(text)
+    if m:
+        kw = m.group(1).strip()
+        if not kw:
+            return
+        keywords = set(kw.lower().split())
+        scored = []
+        for rec in movies:
+            title_low = rec.get("title", "").lower()
+            title_set = set(title_low.split())
+            hit = keywords & title_set
+            if not hit:
+                continue
+            if keywords.issubset(title_set):
+                scored.append((10 * len(hit), rec))
+            else:
+                scored.append((len(hit), rec))
+        if not scored:
+            return
+        scored.sort(key=lambda x: x[0], reverse=True)
+        best = scored[0][1]
+    else:
+        low = text.lower()
+        best = next((r for r in movies if r.get("title", "").lower() == low), None)
+        if not best:
+            return
+
+    chat = best.get("chat")
+    try:
+        cid = int(chat)
+    except (TypeError, ValueError):
+        cid = chat
+
+    try:
+        post = await app.get_messages(cid, int(best.get("id", 0)))
+    except Exception as e:
+        logger.error(f"get post: {e}")
+        await message.reply_text("⚠️ ဒီဇာတ်ကားကို ရှာမတွေ့တော့ပါဘူး။")
+        return
+
+    reply_text = f"{best.get('text','')}\n\n📥 ကြည့်ရန်: {best.get('link')}".strip()
+    try:
+        if post and getattr(post, "media", None):
+            await post.copy(chat_id=message.chat.id, caption=reply_text)
+        else:
+            await message.reply_text(reply_text)
+    except Exception as e:
+        logger.error(f"group reply: {e}")
+        await message.reply_text(reply_text)
 
 
 def run_web():
-    port = int(os.environ.get("PORT", 10000))
-    print(f"🌐 Web server စတင်နေပြီ (port {port})")
     try:
-        web.run(host="0.0.0.0", port=port)
+        from flask import Flask
+
+        flask_app = Flask(__name__)
+
+        @flask_app.route("/")
+        def health():
+            return "ok"
+
+        flask_app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 10000)))
     except Exception as e:
-        print(f"🌐 Web server error: {e}")
-
-
-def run_bot():
-    print("🤖 Bot log in လုပ်နေပါပြီ...")
-    try:
-        app.run()
-    except Exception:
-        print("=" * 50)
-        print("❌ BOT START မအောင်မြင်ပါ! Error ဒီမှာ:\n")
-        traceback.print_exc()
-        print("=" * 50)
+        logger.error(f"web server: {e}")
 
 
 if __name__ == "__main__":
-    print("🔄 Bot စတင်နေပါပြီ...")
-    t = threading.Thread(target=run_web, daemon=True)
-    t.start()
-    run_bot()
+    if sys.platform == "win32":
+        asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+    if not (API_ID and API_HASH and SESSION_STRING):
+        raise SystemExit("API_ID / API_HASH / SESSION_STRING env vars required")
+    if not FILTER_CHANNEL:
+        raise SystemExit("FILTER_CHANNEL env var required")
+    threading.Thread(target=run_web, daemon=True).start()
+    logger.info("Starting Movie Filter Bot...")
+    app.run()
