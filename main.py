@@ -382,8 +382,15 @@ def tmdb_lookup(title):
         import urllib.request as _ur
 
         q = _up.quote(title)
-        url = f"https://api.themoviedb.org/3/search/movie?api_key={TMDB_API_KEY}&query={q}"
-        with _ur.urlopen(url, timeout=10) as r:
+        bearer = TMDB_API_KEY.startswith("eyJ")
+        if bearer:
+            url = f"https://api.themoviedb.org/3/search/movie?query={q}"
+            req = _ur.Request(url, headers={"Authorization": f"Bearer {TMDB_API_KEY}"})
+        else:
+            url = f"https://api.themoviedb.org/3/search/movie?api_key={TMDB_API_KEY}&query={q}"
+            req = _ur.Request(url)
+
+        with _ur.urlopen(req, timeout=10) as r:
             data = _json.load(r)
         results = data.get("results") or []
         if not results:
