@@ -35,6 +35,7 @@ FILTER_CHANNEL = os.environ.get("FILTER_CHANNEL", "").strip()
 GROUPS = [g.strip() for g in os.environ.get("GROUPS", "").split(",") if g.strip()]
 MONGODB_URI = os.environ.get("MONGODB_URI", "").strip()
 OMDB_API_KEY = os.environ.get("OMDB_API_KEY", "").strip()
+TMDB_API_KEY = os.environ.get("TMDB_API_KEY", "").strip()
 DATA_FILE = os.environ.get("DATA_FILE", "filters.json")
 
 URL_PATTERN = re.compile(r"(?:https?://|www\.|t\.me/)\S+", re.IGNORECASE)
@@ -338,6 +339,62 @@ def country_to_tag(country):
     return ""
 
 
+LANG_TO_TAG = {
+    "ko": "#korean",
+    "th": "#thai",
+    "ja": "#japanese",
+    "zh": "#chinese",
+    "hi": "#indian",
+    "ta": "#indian",
+    "te": "#indian",
+    "kn": "#indian",
+    "ml": "#indian",
+    "bn": "#indian",
+    "pa": "#indian",
+    "my": "#burmese",
+    "vi": "#vietnamese",
+    "id": "#indonesian",
+    "tl": "#filipino",
+    "ms": "#malay",
+    "ar": "#arabic",
+    "en": "#hollywood",
+    "es": "#hollywood",
+    "fr": "#hollywood",
+    "de": "#hollywood",
+    "it": "#hollywood",
+    "ru": "#hollywood",
+    "pt": "#hollywood",
+    "sv": "#hollywood",
+    "da": "#hollywood",
+    "no": "#hollywood",
+    "fi": "#hollywood",
+    "pl": "#hollywood",
+    "nl": "#hollywood",
+}
+
+
+def tmdb_lookup(title):
+    if not TMDB_API_KEY or not title:
+        return ""
+    try:
+        import json as _json
+        import urllib.parse as _up
+        import urllib.request as _ur
+
+        q = _up.quote(title)
+        url = f"https://api.themoviedb.org/3/search/movie?api_key={TMDB_API_KEY}&query={q}"
+        with _ur.urlopen(url, timeout=10) as r:
+            data = _json.load(r)
+        results = data.get("results") or []
+        if not results:
+            return ""
+        lang = (results[0].get("original_language") or "").lower()
+        return LANG_TO_TAG.get(lang, "")
+    except Exception as e:
+        logger.error(f"tmdb lookup ({title}): {e}")
+    return ""
+
+
 def omdb_lookup(title):
     if not OMDB_API_KEY or not title:
         return ""
@@ -635,6 +692,8 @@ async def save_cmd(_, message: Message):
     title = extract_title(synopsis) or extract_title(raw_synopsis) or "Unknown"
     num = store.next_num()
     country_tag = current_tag or ""
+    if not country_tag:
+        country_tag = tmdb_lookup(title)
     if not country_tag:
         country_tag = country_to_tag(omdb_lookup(title))
     if not country_tag:
