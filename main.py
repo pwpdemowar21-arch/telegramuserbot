@@ -34,6 +34,7 @@ ALLOWED_USERS = [
 FILTER_CHANNEL = os.environ.get("FILTER_CHANNEL", "").strip()
 GROUPS = [g.strip() for g in os.environ.get("GROUPS", "").split(",") if g.strip()]
 MONGODB_URI = os.environ.get("MONGODB_URI", "").strip()
+OMDB_API_KEY = os.environ.get("OMDB_API_KEY", "").strip()
 DATA_FILE = os.environ.get("DATA_FILE", "filters.json")
 
 URL_PATTERN = re.compile(r"(?:https?://|www\.|t\.me/)\S+", re.IGNORECASE)
@@ -270,6 +271,89 @@ def detect_country(text):
     for kw, tag in KEYWORD_COUNTRY:
         if kw in low:
             return tag
+    return ""
+
+
+COMMON_COUNTRY_MAP = [
+    ("south korea", "#korean"),
+    ("north korea", "#korean"),
+    ("korea", "#korean"),
+    ("thailand", "#thai"),
+    ("japan", "#japanese"),
+    ("hong kong", "#chinese"),
+    ("taiwan", "#chinese"),
+    ("china", "#chinese"),
+    ("india", "#indian"),
+    ("myanmar", "#burmese"),
+    ("burma", "#burmese"),
+    ("vietnam", "#vietnamese"),
+    ("indonesia", "#indonesian"),
+    ("philippines", "#filipino"),
+    ("malaysia", "#malay"),
+    ("egypt", "#arabic"),
+    ("saudi arabia", "#arabic"),
+    ("united arab emirates", "#arabic"),
+    ("iraq", "#arabic"),
+    ("syria", "#arabic"),
+    ("jordan", "#arabic"),
+    ("lebanon", "#arabic"),
+    ("morocco", "#arabic"),
+    ("algeria", "#arabic"),
+    ("tunisia", "#arabic"),
+    ("qatar", "#arabic"),
+    ("kuwait", "#arabic"),
+    ("oman", "#arabic"),
+    ("bahrain", "#arabic"),
+    ("usa", "#hollywood"),
+    ("united states", "#hollywood"),
+    ("united kingdom", "#hollywood"),
+    ("uk", "#hollywood"),
+    ("canada", "#hollywood"),
+    ("australia", "#hollywood"),
+    ("new zealand", "#hollywood"),
+    ("france", "#hollywood"),
+    ("germany", "#hollywood"),
+    ("spain", "#hollywood"),
+    ("italy", "#hollywood"),
+    ("mexico", "#hollywood"),
+    ("brazil", "#hollywood"),
+    ("argentina", "#hollywood"),
+    ("russia", "#hollywood"),
+    ("ireland", "#hollywood"),
+    ("sweden", "#hollywood"),
+    ("denmark", "#hollywood"),
+    ("norway", "#hollywood"),
+    ("finland", "#hollywood"),
+    ("poland", "#hollywood"),
+]
+
+
+def country_to_tag(country):
+    if not country:
+        return ""
+    low = country.lower()
+    for kw, tag in COMMON_COUNTRY_MAP:
+        if kw in low:
+            return tag
+    return ""
+
+
+def omdb_lookup(title):
+    if not OMDB_API_KEY or not title:
+        return ""
+    try:
+        import json as _json
+        import urllib.parse as _up
+        import urllib.request as _ur
+
+        q = _up.quote(title)
+        url = f"https://www.omdbapi.com/?t={q}&apikey={OMDB_API_KEY}"
+        with _ur.urlopen(url, timeout=10) as r:
+            data = _json.load(r)
+        if data.get("Response") == "True":
+            return (data.get("Country") or "").strip()
+    except Exception as e:
+        logger.error(f"omdb lookup ({title}): {e}")
     return ""
 
 
@@ -550,8 +634,11 @@ async def save_cmd(_, message: Message):
     synopsis = clean_text(raw_synopsis)
     title = extract_title(synopsis) or extract_title(raw_synopsis) or "Unknown"
     num = store.next_num()
-    auto_tag = detect_country(raw_synopsis)
-    country_tag = current_tag or auto_tag
+    country_tag = current_tag or ""
+    if not country_tag:
+        country_tag = country_to_tag(omdb_lookup(title))
+    if not country_tag:
+        country_tag = detect_country(raw_synopsis)
     is_series = len(videos) > 1
     type_tag = "#series" if is_series else "#movie"
     db_chat = FILTER_CHANNEL
