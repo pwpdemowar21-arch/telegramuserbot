@@ -194,8 +194,31 @@ SCRIPT_COUNTRY = [
     (r"[\u3040-\u30FF]", "#japanese"),
     (r"[\u4E00-\u9FFF]", "#chinese"),
     (r"[\u0900-\u097F]", "#indian"),
-    (r"[\u1000-\u109F]", "#burmese"),
     (r"[\u0600-\u06FF]", "#arabic"),
+]
+
+BURMESE_KEYWORDS = [
+    ("တောင်ကိုရီးယား", "#korean"),
+    ("ကိုရီးယား", "#korean"),
+    ("ထိုင်း", "#thai"),
+    ("ဂျပန်", "#japanese"),
+    ("တရုတ်", "#chinese"),
+    ("တိုင်ဝမ်", "#chinese"),
+    ("ဟောင်ကောင်", "#chinese"),
+    ("အိန္ဒိယ", "#indian"),
+    ("ဗီယက်နမ်", "#vietnamese"),
+    ("အင်ဒိုနီးရှား", "#indonesian"),
+    ("အင်ဒို", "#indonesian"),
+    ("ဖိလစ်ပိုင်", "#filipino"),
+    ("ဖိလစပ်", "#filipino"),
+    ("မလေးရှား", "#malay"),
+    ("မလေး", "#malay"),
+    ("အာရပ်", "#arabic"),
+    ("ဟောလိဝုဒ်", "#hollywood"),
+    ("အမေရိကန်", "#hollywood"),
+    ("အင်္ဂလိပ်", "#hollywood"),
+    ("မြန်မာ့", "#burmese"),
+    ("မြန်မာ", "#burmese"),
 ]
 
 KEYWORD_COUNTRY = [
@@ -239,6 +262,9 @@ def detect_country(text):
         return ""
     for pattern, tag in SCRIPT_COUNTRY:
         if re.search(pattern, text):
+            return tag
+    for kw, tag in BURMESE_KEYWORDS:
+        if kw in text:
             return tag
     low = text.lower()
     for kw, tag in KEYWORD_COUNTRY:
