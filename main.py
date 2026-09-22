@@ -160,6 +160,7 @@ def save_json(data):
 
 store = Store()
 pending = []
+current_tag = ""
 
 
 def has_url(text):
@@ -204,17 +205,18 @@ def extract_title(text):
     return title
 
 
-def hashtag_from_title(title):
-    tag = re.sub(r"[^A-Za-z0-9]+", "", title)
-    return ("#" + tag) if tag else "#movie"
-
-
 def find_best(movies, text):
     m = SEARCH_PREFIX.match(text)
     if m:
         kw = m.group(1).strip()
         if not kw:
             return None
+        if kw.startswith("#"):
+            tag = kw.lower()
+            matches = [rec for rec in movies if (rec.get("tag") or "").lower() == tag]
+            if not matches:
+                return None
+            return {"multi": matches}
         keywords = set(kw.lower().split())
         scored = []
         for rec in movies:
@@ -282,10 +284,12 @@ HELP_TEXT = (
     "📥 **Movie သိမ်းခြင်း (Admin):**\n"
     "• သူများချန်နယ်က movie post ကို forward လုပ်ပြီး ဒီ bot ဆီ ပို့ပါ\n"
     "• Poster(ပုံ) နှင့် movie(video) နှင့် ဇာတ်ညွှန်းတွေ အကုန်ပို့ပါ\n"
+    "• /tag <country> - နိုင်ငံ hashtag သတ်မှတ်ပါ (ဥပမာ /tag korean)\n"
     "• ပြီးရင် /save ရိုက်ပါ - နံပါတ်စဉ်နဲ့ DB channel ထဲ သိမ်းပေးမယ်\n"
     "• /clear - စာရင်းရှင်းပြီး အသစ်စတင်မယ်\n\n"
     "🔍 **Group ထဲကလူတွေ (Search):**\n"
     "• `movie <နာမည်>` ရိုက်ရှာရင် movie file ပို့ပေးမယ်\n"
+    "• `movie #korean` ဆို Country အလိုက် ရှာပါတယ်\n"
     "• ⛔ Group ထဲ links ပို့ရင် ဖျက်ပါတယ်\n\n"
     "📊 /stats - သိမ်းထားတဲ့ movie အရေအတွက်"
 )
@@ -297,6 +301,14 @@ async def start_help(_, message: Message):
     if len(args) > 1:
         keyword = " ".join(args[1:])
         rec = find_best(store.all_movies(), keyword)
+        if rec and isinstance(rec, dict) and "multi" in rec:
+            matches = rec["multi"]
+            lines = [f"{m.get('num')}. {m.get('title')}" for m in matches[:50]]
+            await message.reply_text(
+                f"🔍 `{keyword}` Country ထဲမှာ **{len(matches)}** ခု တွေ့ပါတယ်:\n\n"
+                + "\n".join(lines)
+            )
+            return
         if rec:
             await send_rec_to_chat(message.chat.id, rec)
             return
@@ -320,10 +332,26 @@ async def stats_cmd(_, message: Message):
 async def clear_cmd(_, message: Message):
     if message.from_user and message.from_user.id not in ALLOWED_USERS:
         return
-    global pending
+    global pending, current_tag
     pending = []
+    current_tag = ""
     store.clear_pending()
     await message.reply_text("🧹 စာရင်းရှင်းပြီးပါပြီ။ အသစ်တွေစတင်ပို့နိုင်ပါတယ်။")
+
+
+@app.on_message(filters.command(["tag", "cat", "country"]))
+async def tag_cmd(_, message: Message):
+    if message.from_user and message.from_user.id not in ALLOWED_USERS:
+        return
+    global current_tag
+    val = message.text.split(maxsplit=1)
+    if len(val) < 2 or not val[1].strip():
+        await message.reply_text("ဥပမာ: /tag korean သို့မဟုတ် /tag thailand")
+        return
+    raw = val[1].strip().lower().split()[0]
+    tag = raw if raw.startswith("#") else "#" + raw
+    current_tag = tag
+    await message.reply_text(f"🏷️ Country tag သတ်မှတ်ပြီးပါပြီ: **{tag}**\nPost တွေပို့ပြီး /save ရိုက်ပါ")
 
 
 @app.on_message(
@@ -366,11 +394,16 @@ async def handle_channel_direct(_, message: Message):
 
 @app.on_message(filters.user(ALLOWED_USERS) & filters.private)
 async def buffer_messages(_, message: Message):
-    if message.command and message.command[0] in ("start", "help", "stats", "count", "clear", "save"):
+    if message.command and message.command[0] in ("start", "help", "stats", "count", "clear", "tag", "cat", "country", "save"):
         return
-    global pending
+    global pending, current_tag
+    text = (message.text or "").strip()
+    if text.startswith("#") and " " not in text:
+        current_tag = text.lower()
+        await message.reply_text(f"🏷️ Country tag သတ်မှတ်ပြီးပါပြီ: **{current_tag}**\nPost တွေပို့ပြီး /save ရိုက်ပါ")
+        return
     attr, _ = msg_media_file(message)
-    if not attr and not (message.text or "").strip():
+    if not attr and not text:
         return
     pending.append({"chat": str(message.chat.id), "msg_id": message.id})
     store.save_pending([])
@@ -432,13 +465,15 @@ async def save_cmd(_, message: Message):
     synopsis = clean_text(raw_synopsis)
     title = extract_title(synopsis) or extract_title(raw_synopsis) or "Unknown"
     num = store.next_num()
-    tag = hashtag_from_title(title)
+    country_tag = current_tag or ""
     is_series = len(videos) > 1
     type_tag = "#series" if is_series else "#movie"
     db_chat = FILTER_CHANNEL
 
+    tags = " ".join([t for t in (country_tag, type_tag) if t])
+
     try:
-        header = f"🏷️ #{num} {tag} {type_tag}"
+        header = f"🏷️ #{num} {tags}".strip()
         poster_msg_id = None
         if poster:
             pm = await send_media(app, db_chat, poster, header)
@@ -450,7 +485,7 @@ async def save_cmd(_, message: Message):
         if synopsis:
             sm = await app.send_message(
                 db_chat,
-                f"{header}\n\n{synopsis}\n\n{tag} {type_tag}",
+                f"{header}\n\n{synopsis}\n\n{tags}",
             )
             synopsis_msg_id = sm.id
 
@@ -462,7 +497,7 @@ async def save_cmd(_, message: Message):
         rec = {
             "num": num,
             "title": title,
-            "tag": tag,
+            "tag": country_tag,
             "type": "series" if is_series else "movie",
             "chat": str(db_chat),
             "poster_msg": poster_msg_id,
@@ -474,7 +509,7 @@ async def save_cmd(_, message: Message):
         await message.reply_text(
             f"✅ **#{num}**  သိမ်းပြီးပါပြီ!\n"
             f"🎬 {title}\n"
-            f"{tag} {type_tag}\n"
+            f"{tags}\n"
             f"📊 စုစုပေါင်း: {store.count()}"
         )
     except Exception as e:
@@ -545,6 +580,16 @@ async def group_handler(_, message: Message):
 
     rec = find_best(movies, text)
     if not rec:
+        return
+
+    if isinstance(rec, dict) and "multi" in rec:
+        matches = rec["multi"]
+        lines = [f"{m.get('num')}. {m.get('title')}" for m in matches[:50]]
+        await message.reply_text(
+            f"🔍 `{text}` Country ထဲမှာ **{len(matches)}** ခု တွေ့ပါတယ်:\n\n"
+            + "\n".join(lines)
+            + "\n\nဇာတ်ကားနာမည် ရိုက်ပြီး ယူနိုင်ပါတယ် (ဥပမာ `movie <နာမည်>`)"
+        )
         return
 
     try:
