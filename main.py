@@ -31,13 +31,24 @@ ALLOWED_USERS = [
     for x in os.environ.get("ALLOWED_USERS", "").split(",")
     if x.strip().isdigit()
 ]
-
 FILTER_CHANNEL = os.environ.get("FILTER_CHANNEL", "").strip()
 GROUPS = [g.strip() for g in os.environ.get("GROUPS", "").split(",") if g.strip()]
+MONGODB_URI = os.environ.get("MONGODB_URI", "").strip()
 DATA_FILE = os.environ.get("DATA_FILE", "filters.json")
 
 URL_PATTERN = re.compile(r"(?:https?://|www\.|t\.me/)\S+", re.IGNORECASE)
+MYANMAR_PATTERN = re.compile(r"[\u1000-\u109F]")
 SEARCH_PREFIX = re.compile(r"^(?:/|!)?movie\s+(.+)$", re.IGNORECASE)
+JUNK_PATTERNS = [
+    r"auto\s*delete",
+    r"auto.?gone",
+    r"5\s*minute",
+    r"5\s*မိနစ်",
+    r"save\s*message",
+    r"saved\s*messages",
+    r"forward.*copy\s*link",
+    r"delete.*in.*(min|hour)",
+]
 
 app = Client(
     "movie_filter_bot",
@@ -47,23 +58,108 @@ app = Client(
 )
 
 
-def load_filters():
+class Store:
+    def __init__(self):
+        self.mongo = None
+        self.movies_col = None
+        if MONGODB_URI:
+            try:
+                from pymongo import MongoClient
+
+                self.client = MongoClient(MONGODB_URI, serverSelectionTimeoutMS=5000)
+                db = self.client.get_default_database()
+                if db is None or ("?" not in MONGODB_URI and "/" not in MONGODB_URI.replace("mongodb+srv://", "")):
+                    db = self.client["movie_filter"]
+                self.movies_col = db["movies"]
+                self.pending_col = db["pending"]
+                self.client.admin.command("ping")
+                self.mongo = True
+                logger.info("MongoDB connected")
+            except Exception as e:
+                logger.error(f"MongoDB connection failed, using JSON file: {e}")
+                self.mongo = None
+
+    def next_num(self):
+        if self.mongo:
+            doc = self.movies_col.find_one_and_update(
+                {"_id": "counter"},
+                {"$inc": {"n": 1}},
+                upsert=True,
+                return_document=True,
+            )
+            return doc["n"]
+        data = load_json()
+        n = data.get("next_num", 1)
+        data["next_num"] = n + 1
+        save_json(data)
+        return n
+
+    def add_movie(self, rec):
+        if self.mongo:
+            rec["_id"] = rec["num"]
+            self.movies_col.replace_one({"_id": rec["num"]}, rec, upsert=True)
+            return
+        data = load_json()
+        data.setdefault("movies", [])
+        data["movies"] = [m for m in data["movies"] if m.get("num") != rec["num"]]
+        data["movies"].append(rec)
+        save_json(data)
+
+    def all_movies(self):
+        if self.mongo:
+            return list(self.movies_col.find({"_id": {"$ne": "counter"}}))
+        return load_json().get("movies", [])
+
+    def count(self):
+        if self.mongo:
+            return self.movies_col.count_documents({"_id": {"$ne": "counter"}})
+        return len(load_json().get("movies", []))
+
+    def save_pending(self, user_id, items):
+        if self.mongo:
+            self.pending_col.replace_one(
+                {"_id": user_id},
+                {"_id": user_id, "items": items},
+                upsert=True,
+            )
+            return
+        data = load_json()
+        data["pending"] = items
+        save_json(data)
+
+    def load_pending(self):
+        if self.mongo:
+            doc = self.pending_col.find_one({"_id": None})
+            return (doc or {}).get("items", [])
+        return load_json().get("pending", [])
+
+    def clear_pending(self):
+        if self.mongo:
+            self.pending_col.delete_many({})
+            return
+        data = load_json()
+        data.pop("pending", None)
+        save_json(data)
+
+
+def load_json():
     try:
         with open(DATA_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        if isinstance(data, dict) and "movies" in data:
-            return data
-        return {"movies": [], "next_id": 1}
+            return json.load(f)
     except Exception:
-        return {"movies": [], "next_id": 1}
+        return {}
 
 
-def save_filters(data):
+def save_json(data):
     try:
         with open(DATA_FILE, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
     except Exception as e:
-        logger.error(f"save_filters: {e}")
+        logger.error(f"save_json: {e}")
+
+
+store = Store()
+pending = []
 
 
 def has_url(text):
@@ -73,46 +169,44 @@ def has_url(text):
 def clean_text(text):
     if not text:
         return ""
-    cleaned = URL_PATTERN.sub("", text)
+    text = URL_PATTERN.sub(" ", text)
+    lines = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        if MYANMAR_PATTERN.search(line):
+            continue
+        low = line.lower()
+        if any(re.search(p, low) for p in JUNK_PATTERNS):
+            continue
+        lines.append(line)
+    cleaned = "\n".join(lines)
     cleaned = re.sub(r"[ \t]+", " ", cleaned)
     cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
     return cleaned.strip()
 
 
-def movie_title(message):
-    text = message.caption or message.text or ""
-    lines = [line.strip() for line in text.strip().splitlines() if line.strip()]
-    if lines:
-        return lines[0]
-    for attr in ("document", "video", "audio", "animation"):
-        obj = getattr(message, attr, None)
-        if obj is not None and getattr(obj, "file_name", None):
-            return obj.file_name
-    return ""
+def extract_title(text):
+    if not text:
+        return ""
+    first = [l for l in text.splitlines() if l.strip()]
+    if not first:
+        return ""
+    title = re.sub(
+        r"\b(1080p|2160p|720p|480p|4k|8k|bluray|hdrip|webrip|hdtv|web)\b",
+        "",
+        first[0],
+        flags=re.IGNORECASE,
+    )
+    title = re.sub(r"[^\w\s\-_().,']", "", title)
+    title = re.sub(r"\s{2,}", " ", title).strip(" .-")
+    return title
 
 
-def index_message(data, message):
-    title = movie_title(message)
-    if not title:
-        return False
-    chat = str(message.chat.id)
-    for m in data.get("movies", []):
-        if m.get("chat") == chat and m.get("msg_id") == message.id:
-            return False
-    rec = {
-        "id": data.get("next_id", 1),
-        "chat": chat,
-        "msg_id": message.id,
-        "title": title,
-        "text": message.caption or message.text or "",
-    }
-    data.setdefault("movies", [])
-    data["movies"].append(rec)
-    data["next_id"] = (data.get("next_id", 1) + 1) % 90000
-    data["movies"] = data["movies"][-5000:]
-    save_filters(data)
-    logger.info(f"Indexed: {title} (id={rec['id']})")
-    return True
+def hashtag_from_title(title):
+    tag = re.sub(r"[^A-Za-z0-9]+", "", title)
+    return ("#" + tag) if tag else "#movie"
 
 
 def find_best(movies, text):
@@ -124,7 +218,7 @@ def find_best(movies, text):
         keywords = set(kw.lower().split())
         scored = []
         for rec in movies:
-            title_low = rec.get("title", "").lower()
+            title_low = (rec.get("title") or "").lower()
             title_set = set(title_low.split())
             hit = keywords & title_set
             if not hit:
@@ -137,79 +231,62 @@ def find_best(movies, text):
         return scored[0][2]
     low = text.lower()
     for rec in movies:
-        if rec.get("title", "").lower() == low:
+        if (rec.get("title") or "").lower() == low:
             return rec
     return None
 
 
-async def send_movie(client, chat_id, rec):
-    chat = rec.get("chat")
-    msg_id = int(rec.get("msg_id", 0))
-    try:
-        cid = int(chat)
-    except (TypeError, ValueError):
-        cid = chat
+def msg_media_file(message):
+    for attr in ("video", "document", "audio", "photo", "animation", "voice"):
+        obj = getattr(message, attr, None)
+        if obj is not None:
+            return attr, obj
+    return None, None
 
-    if rec.get("text"):
-        await client.send_message(chat_id, rec["text"])
 
-    try:
-        group_messages = await client.get_media_group(cid, msg_id)
-    except Exception:
-        group_messages = None
-
-    messages = group_messages or [await client.get_messages(cid, msg_id)]
-    messages = [m for m in messages if m is not None and getattr(m, "media", None)]
-    if not messages:
-        return False
-
-    for m in messages:
-        if m.document:
-            await client.send_document(
-                chat_id,
-                m.document.file_id,
-                file_name=m.document.file_name,
-                caption=m.caption,
-            )
-        elif m.video:
-            await client.send_video(
-                chat_id,
-                m.video.file_id,
-                file_name=m.video.file_name,
-                caption=m.caption,
-                supports_streaming=True,
-            )
-        elif m.audio:
-            await client.send_audio(
-                chat_id,
-                m.audio.file_id,
-                file_name=m.audio.file_name,
-                caption=m.caption,
-            )
-        elif m.photo:
-            await client.send_photo(chat_id, m.photo.file_id, caption=m.caption)
-        elif m.animation:
-            await client.send_animation(chat_id, m.animation.file_id, caption=m.caption)
-        elif m.voice:
-            await client.send_voice(chat_id, m.voice.file_id, caption=m.caption)
-        elif m.video_note:
-            await client.send_video_note(chat_id, m.video_note.file_id)
-        else:
-            await m.copy(chat_id=chat_id)
-    return True
+async def send_media(client, chat_id, message, caption=None):
+    attr, obj = msg_media_file(message)
+    if attr == "video":
+        return await client.send_video(
+            chat_id,
+            obj.file_id,
+            file_name=obj.file_name,
+            caption=caption,
+            supports_streaming=True,
+        )
+    if attr == "document":
+        return await client.send_document(
+            chat_id,
+            obj.file_id,
+            file_name=obj.file_name,
+            caption=caption,
+        )
+    if attr == "audio":
+        return await client.send_audio(
+            chat_id,
+            obj.file_id,
+            file_name=obj.file_name,
+            caption=caption,
+        )
+    if attr == "photo":
+        return await client.send_photo(chat_id, obj.file_id, caption=caption)
+    if attr == "animation":
+        return await client.send_animation(chat_id, obj.file_id, caption=caption)
+    if attr == "voice":
+        return await client.send_voice(chat_id, obj.file_id, caption=caption)
+    return await message.copy(chat_id=chat_id)
 
 
 HELP_TEXT = (
-    "🎬 Movie Filter Bot\n\n"
-    "📥 **Admin (Channel):**\n"
-    "• Movie post (ပုံ/ဗီဒီယို + စာသား) ကို channel ထဲ ပို့ပါ\n"
-    "• Links ပါလာရင် bot က ဖျက်ပြီး စင်တဲ့ post အဖြစ် သိမ်းပေးမယ်\n\n"
-    "🔍 **Group ထဲကလူတွေ:**\n"
-    "• `movie <နာမည်>` ရိုက်ပြီး ရှာနိုင်ပါတယ်\n"
-    "• ဇာတ်ကားနာမည် အတိအကျ ရိုက်ရင်လည်း ရပါတယ်\n"
-    "• ⛔ Group ထဲ links ပို့ရင် bot က ဖျက်ပါတယ်\n\n"
-    "🔗 **Deep link:**\n"
-    "• `t.me/<botusername>?start=<movie>` ဆိုရင် ရှာပေးပါမယ်\n\n"
+    "🎬 Movie Vault Bot\n\n"
+    "📥 **Movie သိမ်းခြင်း (Admin):**\n"
+    "• သူများချန်နယ်က movie post ကို forward လုပ်ပြီး ဒီ bot ဆီ ပို့ပါ\n"
+    "• Poster(ပုံ) နှင့် movie(video) နှင့် ဇာတ်ညွှန်းတွေ အကုန်ပို့ပါ\n"
+    "• ပြီးရင် /save ရိုက်ပါ - နံပါတ်စဉ်နဲ့ DB channel ထဲ သိမ်းပေးမယ်\n"
+    "• /clear - စာရင်းရှင်းပြီး အသစ်စတင်မယ်\n\n"
+    "🔍 **Group ထဲကလူတွေ (Search):**\n"
+    "• `movie <နာမည်>` ရိုက်ရှာရင် movie file ပို့ပေးမယ်\n"
+    "• ⛔ Group ထဲ links ပို့ရင် ဖျက်ပါတယ်\n\n"
     "📊 /stats - သိမ်းထားတဲ့ movie အရေအတွက်"
 )
 
@@ -219,10 +296,9 @@ async def start_help(_, message: Message):
     args = message.text.split()
     if len(args) > 1:
         keyword = " ".join(args[1:])
-        data = load_filters()
-        rec = find_best(data.get("movies", []), keyword)
+        rec = find_best(store.all_movies(), keyword)
         if rec:
-            await send_movie(app, message.chat.id, rec)
+            await send_rec_to_chat(message.chat.id, rec)
             return
         await message.reply_text("⚠️ ဒီဇာတ်ကားကို ရှာမတွေ့ပါဘူး။")
         return
@@ -233,97 +309,209 @@ async def start_help(_, message: Message):
 async def stats_cmd(_, message: Message):
     if message.from_user and message.from_user.id not in ALLOWED_USERS:
         return
-    data = load_filters()
-    await message.reply_text(f"📊 သိမ်းထားတဲ့ movie ဦးရေ: **{len(data.get('movies', []))}**")
+    cnt = store.count()
+    await message.reply_text(
+        f"📊 သိမ်းထားတဲ့ movie ဦးရေ: **{cnt}**\n"
+        f"⏳ pending (မသိမ်းရသေး): **{len(pending)}** post"
+    )
 
 
-@app.on_message(filters.chat(FILTER_CHANNEL) & filters.user(ALLOWED_USERS))
-async def handle_channel_post(_, message: Message):
-    if not (message.media or message.text):
+@app.on_message(filters.command(["clear", "reset"]))
+async def clear_cmd(_, message: Message):
+    if message.from_user and message.from_user.id not in ALLOWED_USERS:
         return
+    global pending
+    pending = []
+    store.clear_pending()
+    await message.reply_text("🧹 စာရင်းရှင်းပြီးပါပြီ။ အသစ်တွေစတင်ပို့နိုင်ပါတယ်။")
 
+
+@app.on_message(
+    filters.chat(FILTER_CHANNEL)
+    & filters.user(ALLOWED_USERS)
+    & (filters.media | filters.text)
+    & ~filters.command(["start", "help", "stats", "count", "clear", "save"])
+)
+async def handle_channel_direct(_, message: Message):
     if message.media_group_id:
         try:
             group = await message._client.get_media_group(message.chat.id, message.id)
-        except Exception as e:
-            logger.error(f"get_media_group: {e}")
+        except Exception:
             return
         first = min(group, key=lambda m: m.id)
         if message.id != first.id:
             return
-        group = sorted(group, key=lambda x: x.id)
-        texts = [m.caption or m.text or "" for m in group]
-        data = load_filters()
-        if any(has_url(t) for t in texts):
-            for m in group:
-                try:
-                    await m.delete()
-                except Exception as e:
-                    logger.error(f"album delete: {e}")
-            for m in group:
-                cap = clean_text(m.caption) if m.caption else None
-                try:
-                    await resend_clean(FILTER_CHANNEL, m, cap)
-                except Exception as e:
-                    logger.error(f"album repost: {e}")
-        else:
-            index_message(data, first)
+        messages = group
+    else:
+        messages = [message]
+
+    texts = [(m.caption or m.text or "") for m in messages]
+    need_clean = any(has_url(t) or MYANMAR_PATTERN.search(t) for t in texts)
+    if not need_clean:
         return
 
-    data = load_filters()
-    text = message.caption or message.text or ""
-
-    if has_url(text):
+    for m in messages:
         try:
-            await message.delete()
+            await m.delete()
         except Exception as e:
             logger.error(f"delete: {e}")
-        cap = clean_text(text)
+
+    for m in sorted(messages, key=lambda x: x.id):
+        cap = clean_text(m.caption) if m.caption else None
         try:
-            if message.media:
-                await resend_clean(FILTER_CHANNEL, message, cap or None)
-            else:
-                await app.send_message(FILTER_CHANNEL, cap)
+            await send_media(app, FILTER_CHANNEL, m, cap or None)
         except Exception as e:
             logger.error(f"repost: {e}")
-            return
-    else:
-        index_message(data, message)
 
 
-async def resend_clean(chat_id, message, caption):
-    if message.document:
-        await app.send_document(
-            chat_id,
-            message.document.file_id,
-            file_name=message.document.file_name,
-            caption=caption,
+@app.on_message(filters.user(ALLOWED_USERS) & filters.private)
+async def buffer_messages(_, message: Message):
+    if message.command and message.command[0] in ("start", "help", "stats", "count", "clear", "save"):
+        return
+    global pending
+    attr, _ = msg_media_file(message)
+    if not attr and not (message.text or "").strip():
+        return
+    pending.append({"chat": str(message.chat.id), "msg_id": message.id})
+    store.save_pending([])
+    total = len(pending)
+    await message.reply_text(
+        f"📥 {total} ခု လက်ခံထားပါပြီ။\n"
+        f"ဆက်ပို့ပါ (poster/စာသား/video) - ပြီးရင် /save ရိုက်ပါ"
+    )
+
+
+@app.on_message(filters.command("save") & filters.private & filters.user(ALLOWED_USERS))
+async def save_cmd(_, message: Message):
+    global pending
+    if not pending:
+        await message.reply_text("📝 ပို့ရမယ့် post တွေ မရှိသေးပါဘူး။ Poster/စာသား/video တွေ forward ပို့ပြီး /save ရိုက်ပါ။")
+        return
+
+    msgs = []
+    for item in pending:
+        try:
+            chat = item["chat"]
+            try:
+                cid = int(chat)
+            except ValueError:
+                cid = chat
+            m = await app.get_messages(cid, int(item["msg_id"]))
+            if m:
+                msgs.append(m)
+        except Exception as e:
+            logger.error(f"get pending message: {e}")
+
+    pending = []
+    store.save_pending([])
+
+    if not msgs:
+        await message.reply_text("❌ Message တွေ ပြန်ရှာမရပါဘူး။")
+        return
+
+    poster = None
+    videos = []
+    texts = []
+    for m in sorted(msgs, key=lambda x: x.id):
+        attr, _ = msg_media_file(m)
+        if attr == "photo" and poster is None:
+            poster = m
+        elif attr in ("video", "document"):
+            videos.append(m)
+        elif m.text:
+            texts.append(m.text or "")
+
+    raw_synopsis = ""
+    if videos and (videos[0].caption or "").strip():
+        raw_synopsis = videos[0].caption
+    elif poster and (poster.caption or "").strip():
+        raw_synopsis = poster.caption
+    elif texts:
+        raw_synopsis = "\n".join(texts)
+
+    synopsis = clean_text(raw_synopsis)
+    title = extract_title(synopsis) or extract_title(raw_synopsis) or "Unknown"
+    num = store.next_num()
+    tag = hashtag_from_title(title)
+    is_series = len(videos) > 1
+    type_tag = "#series" if is_series else "#movie"
+    db_chat = FILTER_CHANNEL
+
+    try:
+        header = f"🏷️ #{num} {tag} {type_tag}"
+        poster_msg_id = None
+        if poster:
+            pm = await send_media(app, db_chat, poster, header)
+            poster_msg_id = pm.id
+        elif not videos:
+            await app.send_message(db_chat, header)
+
+        synopsis_msg_id = None
+        if synopsis:
+            sm = await app.send_message(
+                db_chat,
+                f"{header}\n\n{synopsis}\n\n{tag} {type_tag}",
+            )
+            synopsis_msg_id = sm.id
+
+        video_msg_ids = []
+        for v in videos:
+            vm = await send_media(app, db_chat, v, header)
+            video_msg_ids.append(vm.id)
+
+        rec = {
+            "num": num,
+            "title": title,
+            "tag": tag,
+            "type": "series" if is_series else "movie",
+            "chat": str(db_chat),
+            "poster_msg": poster_msg_id,
+            "synopsis_msg": synopsis_msg_id,
+            "videos": video_msg_ids,
+            "ts": time.time(),
+        }
+        store.add_movie(rec)
+        await message.reply_text(
+            f"✅ **#{num}**  သိမ်းပြီးပါပြီ!\n"
+            f"🎬 {title}\n"
+            f"{tag} {type_tag}\n"
+            f"📊 စုစုပေါင်း: {store.count()}"
         )
-    elif message.video:
-        await app.send_video(
-            chat_id,
-            message.video.file_id,
-            file_name=message.video.file_name,
-            caption=caption,
-            supports_streaming=True,
-        )
-    elif message.audio:
-        await app.send_audio(
-            chat_id,
-            message.audio.file_id,
-            file_name=message.audio.file_name,
-            caption=caption,
-        )
-    elif message.photo:
-        await app.send_photo(chat_id, message.photo.file_id, caption=caption)
-    elif message.animation:
-        await app.send_animation(chat_id, message.animation.file_id, caption=caption)
-    elif message.voice:
-        await app.send_voice(chat_id, message.voice.file_id, caption=caption)
-    elif message.video_note:
-        await app.send_video_note(chat_id, message.video_note.file_id)
-    else:
-        await message.copy(chat_id=chat_id)
+    except Exception as e:
+        logger.error(f"save error: {e}")
+        await message.reply_text(f"❌ သိမ်းရာမှာ အမှားဖြစ်သွားပါတယ်: {e}")
+
+
+async def send_rec_to_chat(chat_id, rec):
+    try:
+        cid = int(rec.get("chat") or FILTER_CHANNEL)
+    except (TypeError, ValueError):
+        cid = FILTER_CHANNEL
+
+    if rec.get("poster_msg"):
+        try:
+            pm = await app.get_messages(cid, rec["poster_msg"])
+            if pm and pm.media:
+                await send_media(app, chat_id, pm)
+        except Exception as e:
+            logger.error(f"send poster: {e}")
+
+    if rec.get("synopsis_msg"):
+        try:
+            sm = await app.get_messages(cid, rec["synopsis_msg"])
+            if sm:
+                await app.send_message(chat_id, sm.text or "")
+        except Exception as e:
+            logger.error(f"send synopsis: {e}")
+
+    videos = rec.get("videos") or []
+    for mid in videos:
+        try:
+            vm = await app.get_messages(cid, mid)
+            if vm and vm.media:
+                await send_media(app, chat_id, vm)
+        except Exception as e:
+            logger.error(f"send video: {e}")
 
 
 @app.on_message(
@@ -342,8 +530,7 @@ async def group_handler(_, message: Message):
             except Exception as e:
                 logger.error(f"link delete: {e}")
             try:
-                warn = "⛔ Group ထဲမှာ links ပို့လို့မရပါဘူး!"
-                await message.reply_text(warn)
+                await message.reply_text("⛔ Group ထဲမှာ links ပို့လို့မရပါဘူး!")
             except Exception as e:
                 logger.error(f"warn send: {e}")
             return
@@ -352,8 +539,7 @@ async def group_handler(_, message: Message):
     if not text or len(text) > 100:
         return
 
-    data = load_filters()
-    movies = data.get("movies", [])
+    movies = store.all_movies()
     if not movies:
         return
 
@@ -362,9 +548,7 @@ async def group_handler(_, message: Message):
         return
 
     try:
-        ok = await send_movie(app, message.chat.id, rec)
-        if not ok:
-            await message.reply_text("⚠️ ဒီဇာတ်ကားကို ရှာမတွေ့တော့ပါဘူး။")
+        await send_rec_to_chat(message.chat.id, rec)
     except Exception as e:
         logger.error(f"group reply: {e}")
         await message.reply_text("⚠️ movie ပို့ရာမှာ အမှားတစ်ခုဖြစ်သွားပါတယ်။")
@@ -393,5 +577,5 @@ if __name__ == "__main__":
     if not FILTER_CHANNEL:
         raise SystemExit("FILTER_CHANNEL env var required")
     threading.Thread(target=run_web, daemon=True).start()
-    logger.info("Starting Movie Filter Bot...")
+    logger.info("Starting Movie Vault Bot...")
     app.run()

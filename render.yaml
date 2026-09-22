@@ -18,3 +18,5 @@ services:
         sync: false
       - key: ALLOWED_USERS
         sync: false
+      - key: MONGODB_URI
+        sync: false
