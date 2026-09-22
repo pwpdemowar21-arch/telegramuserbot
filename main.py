@@ -188,6 +188,65 @@ def clean_text(text):
     return cleaned.strip()
 
 
+SCRIPT_COUNTRY = [
+    (r"[\uAC00-\uD7AF]", "#korean"),
+    (r"[\u0E00-\u0E7F]", "#thai"),
+    (r"[\u3040-\u30FF]", "#japanese"),
+    (r"[\u4E00-\u9FFF]", "#chinese"),
+    (r"[\u0900-\u097F]", "#indian"),
+    (r"[\u1000-\u109F]", "#burmese"),
+    (r"[\u0600-\u06FF]", "#arabic"),
+]
+
+KEYWORD_COUNTRY = [
+    ("korean", "#korean"),
+    ("korea", "#korean"),
+    ("thailand", "#thai"),
+    ("thai", "#thai"),
+    ("chinese", "#chinese"),
+    ("china", "#chinese"),
+    ("taiwan", "#chinese"),
+    ("japanese", "#japanese"),
+    ("japan", "#japanese"),
+    ("hindi", "#indian"),
+    ("tamil", "#indian"),
+    ("telugu", "#indian"),
+    ("bollywood", "#indian"),
+    ("indian", "#indian"),
+    ("india", "#indian"),
+    ("burmese", "#burmese"),
+    ("myanmar", "#burmese"),
+    ("vietnamese", "#vietnamese"),
+    ("vietnam", "#vietnamese"),
+    ("indonesian", "#indonesian"),
+    ("indonesia", "#indonesian"),
+    ("filipino", "#filipino"),
+    ("pinoy", "#filipino"),
+    ("philippines", "#filipino"),
+    ("malay", "#malay"),
+    ("malaysia", "#malay"),
+    ("arabic", "#arabic"),
+    ("arab", "#arabic"),
+    ("hollywood", "#hollywood"),
+    ("english", "#hollywood"),
+    ("usa", "#hollywood"),
+    ("american", "#hollywood"),
+]
+
+
+def detect_country(text):
+    if not text:
+        return ""
+    for pattern, tag in SCRIPT_COUNTRY:
+        if re.search(pattern, text):
+            return tag
+    low = text.lower()
+    for kw, tag in KEYWORD_COUNTRY:
+        if kw in low:
+            return tag
+    return ""
+
+
 def extract_title(text):
     if not text:
         return ""
@@ -465,7 +524,8 @@ async def save_cmd(_, message: Message):
     synopsis = clean_text(raw_synopsis)
     title = extract_title(synopsis) or extract_title(raw_synopsis) or "Unknown"
     num = store.next_num()
-    country_tag = current_tag or ""
+    auto_tag = detect_country(raw_synopsis)
+    country_tag = current_tag or auto_tag
     is_series = len(videos) > 1
     type_tag = "#series" if is_series else "#movie"
     db_chat = FILTER_CHANNEL
