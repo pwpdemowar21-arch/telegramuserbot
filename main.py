@@ -638,8 +638,7 @@ async def buffer_messages(_, message: Message):
     attr, _ = msg_media_file(message)
     if not attr and not text:
         return
-    pending.append({"chat": str(message.chat.id), "msg_id": message.id})
-    store.save_pending([])
+    pending.append({"msg": message, "chat": str(message.chat.id), "msg_id": message.id})
     total = len(pending)
     await message.reply_text(
         f"📥 {total} ခု လက်ခံထားပါပြီ။\n"
@@ -654,64 +653,47 @@ async def save_cmd(_, message: Message):
         await message.reply_text("📝 ပို့ရမယ့် post တွေ မရှိသေးပါဘူး။ Poster/စာသား/video တွေ forward ပို့ပြီး /save ရိုက်ပါ။")
         return
 
-    msgs = []
-    for item in pending:
-        try:
-            chat = item["chat"]
-            try:
-                cid = int(chat)
-            except ValueError:
-                cid = chat
-            m = await app.get_messages(cid, int(item["msg_id"]))
-            if m:
-                msgs.append(m)
-        except Exception as e:
-            logger.error(f"get pending message: {e}")
-
-    pending = []
-    store.save_pending([])
-
-    if not msgs:
-        await message.reply_text("❌ Message တွေ ပြန်ရှာမရပါဘူး။")
-        return
-
-    poster = None
-    videos = []
-    texts = []
-    for m in sorted(msgs, key=lambda x: x.id):
-        attr, _ = msg_media_file(m)
-        if attr == "photo" and poster is None:
-            poster = m
-        elif attr in ("video", "document"):
-            videos.append(m)
-        elif m.text:
-            texts.append(m.text or "")
-
-    raw_synopsis = ""
-    if videos and (videos[0].caption or "").strip():
-        raw_synopsis = videos[0].caption
-    elif poster and (poster.caption or "").strip():
-        raw_synopsis = poster.caption
-    elif texts:
-        raw_synopsis = "\n".join(texts)
-
-    synopsis = clean_text(raw_synopsis)
-    title = extract_title(synopsis) or extract_title(raw_synopsis) or "Unknown"
-    num = store.next_num()
-    country_tag = current_tag or ""
-    if not country_tag:
-        country_tag = tmdb_lookup(title)
-    if not country_tag:
-        country_tag = country_to_tag(omdb_lookup(title))
-    if not country_tag:
-        country_tag = detect_country(raw_synopsis)
-    is_series = len(videos) > 1
-    type_tag = "#series" if is_series else "#movie"
-    db_chat = FILTER_CHANNEL
-
-    tags = " ".join([t for t in (country_tag, type_tag) if t])
+    await message.reply_text(f"⏳ သိမ်းနေပါပြီ... ({len(pending)} ခု)")
 
     try:
+        msgs = [p["msg"] for p in pending if p.get("msg")]
+
+        poster = None
+        videos = []
+        texts = []
+        for m in sorted(msgs, key=lambda x: x.id):
+            attr, _ = msg_media_file(m)
+            if attr == "photo" and poster is None:
+                poster = m
+            elif attr in ("video", "document"):
+                videos.append(m)
+            elif m.text:
+                texts.append(m.text or "")
+
+        raw_synopsis = ""
+        if videos and (videos[0].caption or "").strip():
+            raw_synopsis = videos[0].caption
+        elif poster and (poster.caption or "").strip():
+            raw_synopsis = poster.caption
+        elif texts:
+            raw_synopsis = "\n".join(texts)
+
+        synopsis = clean_text(raw_synopsis)
+        title = extract_title(synopsis) or extract_title(raw_synopsis) or "Unknown"
+        num = store.next_num()
+        country_tag = current_tag or ""
+        if not country_tag:
+            country_tag = tmdb_lookup(title)
+        if not country_tag:
+            country_tag = country_to_tag(omdb_lookup(title))
+        if not country_tag:
+            country_tag = detect_country(raw_synopsis)
+        is_series = len(videos) > 1
+        type_tag = "#series" if is_series else "#movie"
+        db_chat = FILTER_CHANNEL
+
+        tags = " ".join([t for t in (country_tag, type_tag) if t])
+
         header = f"🏷️ #{num} {tags}".strip()
         poster_msg_id = None
         if poster:
@@ -745,6 +727,7 @@ async def save_cmd(_, message: Message):
             "ts": time.time(),
         }
         store.add_movie(rec)
+        pending = []
         await message.reply_text(
             f"✅ **#{num}**  သိမ်းပြီးပါပြီ!\n"
             f"🎬 {title}\n"
@@ -752,8 +735,11 @@ async def save_cmd(_, message: Message):
             f"📊 စုစုပေါင်း: {store.count()}"
         )
     except Exception as e:
-        logger.error(f"save error: {e}")
-        await message.reply_text(f"❌ သိမ်းရာမှာ အမှားဖြစ်သွားပါတယ်: {e}")
+        logger.exception("save_cmd failed")
+        try:
+            await message.reply_text(f"❌ သိမ်းရာမှာ အမှားဖြစ်သွားပါတယ်: {e}")
+        except Exception:
+            pass
 
 
 async def send_rec_to_chat(chat_id, rec):
