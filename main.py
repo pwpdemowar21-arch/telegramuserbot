@@ -39,7 +39,7 @@ OMDB_API_KEY = os.environ.get("OMDB_API_KEY", "").strip()
 TMDB_API_KEY = os.environ.get("TMDB_API_KEY", "").strip()
 DATA_FILE = os.environ.get("DATA_FILE", "filters.json")
 DB_PEER_HASH = os.environ.get("DB_PEER_HASH", "").strip()
-BOT_VERSION = "v12"
+BOT_VERSION = "v13"
 
 URL_PATTERN = re.compile(r"(?:https?://|www\.|t\.me/)\S+", re.IGNORECASE)
 MYANMAR_PATTERN = re.compile(r"[\u1000-\u109F]")
@@ -371,6 +371,56 @@ LANG_TO_TAG = {
 }
 
 
+ISO_COUNTRY_TO_TAG = {
+    "KR": "#korean",
+    "KP": "#korean",
+    "TH": "#thai",
+    "JP": "#japanese",
+    "CN": "#chinese",
+    "TW": "#chinese",
+    "HK": "#chinese",
+    "IN": "#indian",
+    "LK": "#indian",
+    "MM": "#burmese",
+    "VN": "#vietnamese",
+    "ID": "#indonesian",
+    "PH": "#filipino",
+    "MY": "#malay",
+    "SG": "#malay",
+    "AE": "#arabic",
+    "SA": "#arabic",
+    "EG": "#arabic",
+    "IQ": "#arabic",
+    "JO": "#arabic",
+    "LB": "#arabic",
+    "QA": "#arabic",
+    "KW": "#arabic",
+    "OM": "#arabic",
+    "BH": "#arabic",
+    "US": "#hollywood",
+    "GB": "#hollywood",
+    "CA": "#hollywood",
+    "AU": "#hollywood",
+    "NZ": "#hollywood",
+    "FR": "#hollywood",
+    "DE": "#hollywood",
+    "ES": "#hollywood",
+    "IT": "#hollywood",
+    "MX": "#hollywood",
+    "BR": "#hollywood",
+    "AR": "#hollywood",
+    "RU": "#hollywood",
+    "IE": "#hollywood",
+    "SE": "#hollywood",
+    "DK": "#hollywood",
+    "NO": "#hollywood",
+    "FI": "#hollywood",
+    "PL": "#hollywood",
+    "NL": "#hollywood",
+    "ZA": "#hollywood",
+}
+
+
 LOOKUP_CACHE = {}
 
 
@@ -387,19 +437,48 @@ def tmdb_lookup(title):
         q = _up.quote(title)
         bearer = TMDB_API_KEY.startswith("eyJ")
         if bearer:
-            url = f"https://api.themoviedb.org/3/search/movie?query={q}"
-            req = _ur.Request(url, headers={"Authorization": f"Bearer {TMDB_API_KEY}"})
+            search_url = f"https://api.themoviedb.org/3/search/movie?query={q}"
+            headers = {"Authorization": f"Bearer {TMDB_API_KEY}", "Accept": "application/json"}
+            req = _ur.Request(search_url, headers=headers)
         else:
-            url = f"https://api.themoviedb.org/3/search/movie?api_key={TMDB_API_KEY}&query={q}"
-            req = _ur.Request(url)
+            search_url = f"https://api.themoviedb.org/3/search/movie?api_key={TMDB_API_KEY}&query={q}"
+            req = _ur.Request(search_url)
 
-        with _ur.urlopen(req, timeout=5) as r:
+        with _ur.urlopen(req, timeout=6) as r:
             data = _json.load(r)
         results = data.get("results") or []
         tag = ""
+        tmdb_id = None
         if results:
+            res = results[0]
+            origin = res.get("origin_country") or []
+            for code in origin:
+                code = str(code).upper()
+                if code in ISO_COUNTRY_TO_TAG:
+                    tag = ISO_COUNTRY_TO_TAG[code]
+                    break
+            if not tag and res.get("id"):
+                tmdb_id = res["id"]
+
+        if not tag and tmdb_id:
+            if bearer:
+                detail_url = f"https://api.themoviedb.org/3/movie/{tmdb_id}"
+                req2 = _ur.Request(detail_url, headers=headers)
+            else:
+                detail_url = f"https://api.themoviedb.org/3/movie/{tmdb_id}?api_key={TMDB_API_KEY}"
+                req2 = _ur.Request(detail_url)
+            with _ur.urlopen(req2, timeout=6) as r2:
+                detail = _json.load(r2)
+            for pc in detail.get("production_countries") or []:
+                t = country_to_tag(pc.get("name") or "")
+                if t:
+                    tag = t
+                    break
+
+        if not tag and results:
             lang = (results[0].get("original_language") or "").lower()
             tag = LANG_TO_TAG.get(lang, "")
+        logger.info(f"tmdb tag for {title!r}: {tag or '(none)'}")
         LOOKUP_CACHE[title] = tag
         return tag
     except Exception as e:
