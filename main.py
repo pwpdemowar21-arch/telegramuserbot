@@ -543,7 +543,10 @@ async def resolve_channel(client):
         raise ValueError("FILTER_CHANNEL env var MISSING")
     s = str(ref).strip()
     try:
-        chat = await client.get_chat(s)
+        if s.lstrip("-").isdigit():
+            chat = await client.get_chat(int(s))
+        else:
+            chat = await client.get_chat(s)
     except Exception as e:
         hint = ""
         if "Peer id invalid" in str(e) or "peer id" in str(e).lower():
@@ -652,9 +655,14 @@ async def dm_stats(rep):
 async def dm_debug(rep):
     try:
         chan_id = await resolve_channel(app)
-        chan_line = f"• DB channel ID: `{chan_id}` ✅"
+        try:
+            ch = await app.get_chat(chan_id)
+            title = getattr(ch, "title", "") or "no-title"
+            chan_line = f"• DB channel: `{chan_id}` ({title}) ✅"
+        except Exception:
+            chan_line = f"• DB channel: `{chan_id}` ✅"
     except Exception as e:
-        chan_line = f"• DB channel: ⚠️ {e}"
+        chan_line = f"• DB channel: ⚠️ {str(e)[:160]}"
     lines = [
         "🧪 **Debug info**",
         f"• API_ID: `{'set' if API_ID else 'MISSING'}`",
