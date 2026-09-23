@@ -652,6 +652,26 @@ async def handle_channel_direct(_, message: Message):
 buffer_status = {}
 
 
+def pending_receipt(pending):
+    lines = []
+    icons = {
+        "photo": "🖼️ Poster",
+        "video": "🎬 Movie",
+        "document": "🎬 File",
+        "audio": "🎵 Audio",
+        "animation": "🪄 GIF",
+        "voice": "🎙️ Voice",
+    }
+    for i, p in enumerate(pending, 1):
+        m = p.get("msg")
+        attr, _ = msg_media_file(m)
+        icon = icons.get(attr, "📝 ဇာတ်ညွှန်း")
+        lines.append(f"{i:02}. {icon}")
+    if len(lines) > 100:
+        lines = lines[:100] + ["... (နောက်ထပ် ဆက်ပါ)"]
+    return "\n".join(lines)
+
+
 @app.on_message(ADMIN_FILTER & filters.private)
 async def buffer_messages(_, message: Message):
     global pending, current_tag
@@ -667,7 +687,11 @@ async def buffer_messages(_, message: Message):
         return
     pending.append({"msg": message, "chat": str(message.chat.id), "msg_id": message.id})
     total = len(pending)
-    status = f"📥 **{total} ခု** လက်ခံထားပါပြီ။\n\nဆက်ပို့ပါ (poster/စာသား/video) - ပြီးရင် **/save** သို့မဟုတ် Admin Menu မှ Save နှိပ်ပါ"
+    status = (
+        f"📥 **{total} ခု** လက်ခံထားပါပြီ။\n\n"
+        f"{pending_receipt(pending)}\n\n"
+        f"ဆက်ပို့ပါ - ပြီးရင် **/save** သို့မဟုတ် Admin Menu မှ Save နှိပ်ပါ"
+    )
     try:
         old = buffer_status.get(message.from_user.id) if message.from_user else None
         if old:
@@ -683,9 +707,25 @@ async def buffer_messages(_, message: Message):
 async def do_save(rep):
     global pending
     uid = rep.from_user.id if (rep.from_user and hasattr(rep, "from_user")) else None
+    progress_msg = None
+
+    async def _status(text):
+        nonlocal progress_msg
+        try:
+            if progress_msg is not None:
+                return await progress_msg.edit_text(text)
+            progress_msg = await rep.reply_text(text)
+            return progress_msg
+        except Exception:
+            try:
+                progress_msg = await rep.reply_text(text)
+                return progress_msg
+            except Exception:
+                return None
+
     try:
         if not pending:
-            await rep.reply_text(
+            await _status(
                 "📝 Post တွေ မရောက်သေးပါဘူး။\n"
                 "Poster/စာသား/video တွေ forward ပို့ပြီးမှ Save နှိပ်ပါ။\n"
                 "(📊 /stats ရိုက်ပြီး pending အရေအတွက် ကြည့်လို့ရတယ်)"
@@ -695,7 +735,7 @@ async def do_save(rep):
         pass
 
     logger.info(f"save: started by {uid}, pending={len(pending)}")
-    progress_msg = await rep.reply_text(f"⏳ သိမ်းနေပါပြီ... ({len(pending)} ခု)")
+    await _status(f"⏳ သိမ်းနေပါပြီ... ({len(pending)} ခု)")
 
     async def pace():
         await asyncio.sleep(3)
@@ -743,10 +783,7 @@ async def do_save(rep):
         done = 0
 
         async def update_progress():
-            try:
-                await progress_msg.edit_text(f"⏳ သိမ်းနေပါပြီ... **{done}/{total_ops}** 🎬 {title}")
-            except Exception:
-                pass
+            await _status(f"⏳ သိမ်းနေပါပြီ... **{done}/{total_ops}** 🎬 {title}")
 
         header = f"🏷️ #{num} {tags}".strip()
         poster_msg_id = None
@@ -801,7 +838,7 @@ async def do_save(rep):
             except Exception:
                 pass
             buffer_status.pop(uid, None)
-        await progress_msg.edit_text(
+        await _status(
             f"✅ **#{num}**  သိမ်းပြီးပါပြီ!\n"
             f"🎬 {title}\n"
             f"{tags}\n"
@@ -809,13 +846,7 @@ async def do_save(rep):
         )
     except Exception as e:
         logger.exception("save failed")
-        try:
-            await progress_msg.edit_text(f"❌ သိမ်းရာမှာ အမှားဖြစ်သွားပါတယ်: {e}")
-        except Exception:
-            try:
-                await rep.reply_text(f"❌ သိမ်းရာမှာ အမှားဖြစ်သွားပါတယ်: {e}")
-            except Exception:
-                pass
+        await _status(f"❌ သိမ်းရာမှာ အမှားဖြစ်သွားပါတယ်: {e}")
 
 
 @app.on_message(filters.command("save") & filters.private & ADMIN_FILTER)
