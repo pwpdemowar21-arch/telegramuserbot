@@ -677,7 +677,10 @@ async def save_cmd(_, message: Message):
     except Exception:
         pass
 
-    await message.reply_text(f"⏳ သိမ်းနေပါပြီ... ({len(pending)} ခု)")
+    progress_msg = await message.reply_text(f"⏳ သိမ်းနေပါပြီ... ({len(pending)} ခု)")
+
+    async def pace():
+        await asyncio.sleep(3)
 
     try:
         msgs = [p["msg"] for p in pending if p.get("msg")]
@@ -718,13 +721,28 @@ async def save_cmd(_, message: Message):
 
         tags = " ".join([t for t in (country_tag, type_tag) if t])
 
+        total_ops = (1 if poster else 0) + (1 if synopsis else 0) + len(videos)
+        done = 0
+
+        async def update_progress():
+            try:
+                await progress_msg.edit_text(f"⏳ သိမ်းနေပါပြီ... **{done}/{total_ops}** 🎬 {title}")
+            except Exception:
+                pass
+
         header = f"🏷️ #{num} {tags}".strip()
         poster_msg_id = None
         if poster:
             pm = await send_media(app, db_chat, poster, header)
             poster_msg_id = pm.id
+            done += 1
+            await update_progress()
+            await pace()
         elif not videos:
             await app.send_message(db_chat, header)
+            done += 1
+            await update_progress()
+            await pace()
 
         synopsis_msg_id = None
         if synopsis:
@@ -733,11 +751,18 @@ async def save_cmd(_, message: Message):
                 f"{header}\n\n{synopsis}\n\n{tags}",
             )
             synopsis_msg_id = sm.id
+            done += 1
+            await update_progress()
+            await pace()
 
         video_msg_ids = []
         for v in videos:
             vm = await send_media(app, db_chat, v, header)
             video_msg_ids.append(vm.id)
+            done += 1
+            if done % 3 == 0 or done == total_ops:
+                await update_progress()
+            await pace()
 
         rec = {
             "num": num,
@@ -761,9 +786,12 @@ async def save_cmd(_, message: Message):
     except Exception as e:
         logger.exception("save_cmd failed")
         try:
-            await message.reply_text(f"❌ သိမ်းရာမှာ အမှားဖြစ်သွားပါတယ်: {e}")
+            await progress_msg.edit_text(f"❌ သိမ်းရာမှာ အမှားဖြစ်သွားပါတယ်: {e}")
         except Exception:
-            pass
+            try:
+                await message.reply_text(f"❌ သိမ်းရာမှာ အမှားဖြစ်သွားပါတယ်: {e}")
+            except Exception:
+                pass
 
 
 async def send_rec_to_chat(chat_id, rec):
