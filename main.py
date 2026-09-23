@@ -45,7 +45,7 @@ DB_PEER_HASH = os.environ.get("DB_PEER_HASH", "").strip()
 DB_PEER_HASH_FILE = os.path.join(
     tempfile.gettempdir(), "db_peer_hash.txt"
 )
-BOT_VERSION = "v26"
+BOT_VERSION = "v27"
 
 URL_PATTERN = re.compile(r"(?:https?://|www\.|t\.me/)\S+", re.IGNORECASE)
 MYANMAR_PATTERN = re.compile(r"[\u1000-\u109F]")
@@ -744,8 +744,9 @@ HELP_TEXT = (
     "📥 **Movie သိမ်းခြင်း:**\n"
     "• သူများချန်နယ်က movie post ကို forward လုပ်ပြီး ဒီ bot ဆီ ပို့ပါ\n"
     "• Poster(ပုံ) နှင့် movie(video) နှင့် ဇာတ်ညွှန်းတွေ အကုန်ပို့ပါ\n"
-    "• သိမ်းတဲ့ **caption (post)** တိုင်း ရှေ့မှာ **#နံပါတ်** ပါမယ် — movie(video) တွေမှာ မပါဘူး\n"
-    "• ပြီးရင် **/save** ရိုက်ပါ - caption ရှေ့မှာ **#နံပါတ်** + ဇာတ်ညွှန်းစာတွေ နဲ့ DB channel ထဲ သိမ်းပေးမယ်\n"
+    "• သိမ်းတဲ့ **caption (post)** တိုင်း ရှေ့မှာ **နံပါတ်** ကပ်တွဲပါမယ် (ဥပမာ `1 - Movie Name`) — movie(video) တွေမှာ မပါဘူး\n"
+    "• TMDB ကနေ နိုင်ငံတွေ့ရင် `#country` လေးပါ ထည့်ပေးမယ်\n"
+    "• ပြီးရင် **/save** ရိုက်ပါ - **နံပါတ် - caption** နဲ့အတူ ဇာတ်ညွှန်းစာတွေကို DB channel ထဲ သိမ်းပေးမယ်\n"
     "• /admin - Admin Menu (ခလုတ်တွေနဲ့ အလုပ်လုပ်လို့ရတယ်)\n"
     "• /clear - စာရင်းရှင်းပြီး အသစ်စတင်မယ်\n\n"
     "📊 /stats - သိမ်းထားတဲ့ movie အရေအတွက်\n"
@@ -1172,7 +1173,22 @@ async def do_save(rep):
                 last_num = num
                 last_title = title
 
-                post_caption = f"#{num}" + (f"\n\n{synopsis}" if synopsis else "")
+                country_tag = tmdb_lookup(title)
+                if not country_tag:
+                    country_tag = country_to_tag(omdb_lookup(title))
+                if not country_tag:
+                    country_tag = detect_country(raw_synopsis)
+
+                slines = synopsis.splitlines()
+                first = slines[0].strip() if slines else ""
+                rest = "\n".join(slines[1:]).strip() if len(slines) > 1 else ""
+                head = f"{num} - {first}" if first else str(num)
+                cap_parts = [head]
+                if country_tag:
+                    cap_parts.append(country_tag)
+                if rest:
+                    cap_parts.append(rest)
+                post_caption = "\n".join(cap_parts)
 
                 poster_msg_id = None
                 if poster:
@@ -1193,7 +1209,7 @@ async def do_save(rep):
                 rec = {
                     "num": num,
                     "title": title,
-                    "tag": "",
+                    "tag": country_tag,
                     "type": "series" if len(videos) > 1 else "movie",
                     "chat": str(db_chat),
                     "poster_msg": poster_msg_id,
