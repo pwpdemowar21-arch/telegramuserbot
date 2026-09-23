@@ -528,6 +528,31 @@ async def send_media(client, chat_id, message, caption=None):
     return await message.copy(chat_id=chat_id)
 
 
+_resolved_channel = None
+
+
+async def resolve_channel(client):
+    global _resolved_channel
+    if _resolved_channel is not None:
+        return _resolved_channel
+    ref = FILTER_CHANNEL
+    if not ref:
+        raise ValueError("FILTER_CHANNEL env var MISSING")
+    s = str(ref).strip()
+    if s.lstrip("-").isdigit():
+        _resolved_channel = int(s)
+        return _resolved_channel
+    try:
+        chat = await client.get_chat(ref)
+    except Exception as e:
+        raise ValueError(
+            f"FILTER_CHANNEL (`{ref}`) ကို Telegram မှာ ရှာမတွေ့ဘူး။ "
+            f"Channel ရဲ့ numerical ID **(-100..........)** ကို env မှာ ထည့်ပါ။ ({e})"
+        ) from e
+    _resolved_channel = chat.id
+    return chat.id
+
+
 HELP_TEXT = (
     "🎬 Movie Vault Bot\n\n"
     "📥 **Movie သိမ်းခြင်း (Admin):**\n"
@@ -563,6 +588,11 @@ async def dm_stats(rep):
 
 
 async def dm_debug(rep):
+    try:
+        chan_id = await resolve_channel(app)
+        chan_line = f"• DB channel ID: `{chan_id}` ✅"
+    except Exception as e:
+        chan_line = f"• DB channel: ⚠️ {e}"
     lines = [
         "🧪 **Debug info**",
         f"• API_ID: `{'set' if API_ID else 'MISSING'}`",
@@ -570,6 +600,7 @@ async def dm_debug(rep):
         f"• BOT_TOKEN: `{'set (' + BOT_TOKEN[:8] + '...)' if BOT_TOKEN else 'MISSING'}`",
         f"• ALLOWED_USERS: `{ALLOWED_USERS}`",
         f"• FILTER_CHANNEL: `{FILTER_CHANNEL or 'MISSING'}`",
+        chan_line,
         f"• GROUPS: `{GROUPS}`",
         f"• MongoDB: `{'ON' if store.mongo else 'JSON (filters.json)'}`",
         f"• TMDB: `{'set' if TMDB_API_KEY else 'no'}` / OMDB: `{'set' if OMDB_API_KEY else 'no'}`",
@@ -657,7 +688,8 @@ async def handle_channel_direct(_, message: Message):
     for m in sorted(messages, key=lambda x: x.id):
         cap = clean_text(m.caption) if m.caption else None
         try:
-            await send_media(app, FILTER_CHANNEL, m, cap or None)
+            db_chat = await resolve_channel(m._client)
+            await send_media(app, db_chat, m, cap or None)
         except Exception as e:
             logger.error(f"repost: {e}")
 
@@ -843,7 +875,7 @@ async def do_save(rep):
             await _status("📝 Post တွေ မရောက်သေးပါဘူး။")
             return
 
-        db_chat = FILTER_CHANNEL
+        db_chat = await resolve_channel(app)
         done = 0
         errors = []
         first_num = None
@@ -1044,9 +1076,15 @@ async def admin_menu_cb(client: Client, cb: CallbackQuery):
 
 async def send_rec_to_chat(chat_id, rec):
     try:
-        cid = int(rec.get("chat") or FILTER_CHANNEL)
+        cid = int(rec.get("chat") or "")
     except (TypeError, ValueError):
-        cid = FILTER_CHANNEL
+        cid = None
+    if cid is None:
+        try:
+            cid = await resolve_channel(app)
+        except Exception as e:
+            logger.error(f"resolve channel: {e}")
+            return
 
     if rec.get("poster_msg"):
         try:
