@@ -627,10 +627,10 @@ async def handle_channel_direct(_, message: Message):
 
 @app.on_message(filters.user(ALLOWED_USERS) & filters.private)
 async def buffer_messages(_, message: Message):
-    if message.command and message.command[0] in ("start", "help", "stats", "count", "clear", "tag", "cat", "country", "save"):
-        return
     global pending, current_tag
     text = (message.text or "").strip()
+    if text.startswith("/"):
+        return
     if text.startswith("#") and " " not in text:
         current_tag = text.lower()
         await message.reply_text(f"🏷️ Country tag သတ်မှတ်ပြီးပါပြီ: **{current_tag}**\nPost တွေပို့ပြီး /save ရိုက်ပါ")
