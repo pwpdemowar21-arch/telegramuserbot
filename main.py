@@ -5,6 +5,7 @@ import os
 import re
 import sys
 import threading
+import tempfile
 import time
 
 # Fix for Python 3.14: Pyrogram needs an event loop before import
@@ -39,7 +40,10 @@ OMDB_API_KEY = os.environ.get("OMDB_API_KEY", "").strip()
 TMDB_API_KEY = os.environ.get("TMDB_API_KEY", "").strip()
 DATA_FILE = os.environ.get("DATA_FILE", "filters.json")
 DB_PEER_HASH = os.environ.get("DB_PEER_HASH", "").strip()
-BOT_VERSION = "v17"
+DB_PEER_HASH_FILE = os.path.join(
+    tempfile.gettempdir(), "db_peer_hash.txt"
+)
+BOT_VERSION = "v18"
 
 URL_PATTERN = re.compile(r"(?:https?://|www\.|t\.me/)\S+", re.IGNORECASE)
 MYANMAR_PATTERN = re.compile(r"[\u1000-\u109F]")
@@ -655,6 +659,14 @@ if FILTER_CHANNEL:
             logger.info(
                 f"DB channel post seen: id={p[0]} hash={p[1]} title={(message.chat.title or '')[:30]}"
             )
+            try:
+                with open(DB_PEER_HASH_FILE, "w", encoding="utf-8") as fh:
+                    fh.write(str(p[1]))
+                logger.info(
+                    f"DB channel hash persisted to {DB_PEER_HASH_FILE} — /save will work without env from now on"
+                )
+            except Exception as fe:
+                logger.warning(f"could not persist hash: {fe}")
         except Exception:
             logger.info("DB channel post seen (peer not cached yet)")
 
@@ -669,7 +681,8 @@ HELP_TEXT = (
     "• /admin - Admin Menu (ခလုတ်တွေနဲ့ အလုပ်လုပ်လို့ရတယ်)\n"
     "• /clear - စာရင်းရှင်းပြီး အသစ်စတင်မယ်\n\n"
     "📊 /stats - သိမ်းထားတဲ့ movie အရေအတွက်\n"
-    "🧪 /debug - config စစ်ဆေးရန်"
+    "🧪 /debug - config စစ်ဆေးရန်\n"
+    "🔑 /hash <access_hash> - DB channel access_hash ထည့်ရန်"
 )
 
 
@@ -878,6 +891,27 @@ async def dm_router(_, message: Message):
             return
         if cmd == "debug":
             await dm_debug(message)
+            return
+        if cmd == "hash":
+            if not arg:
+                await message.reply_text(
+                    "📌 **/hash <number>**\n\n"
+                    "DB channel ရဲ့ access hash ကို ထည့်ဖို့:\n"
+                    "1) MyDatabasechannel ရဲ့ post တစ်ခုကို `@RawDataBot` (သို့) `@getmyid_bot` ဆီ forward ပို့ပါ\n"
+                    "2) Reply ထဲက **access_hash** (ဥပမာ 1234567890123456789) ကို ယူပါ\n"
+                    "3) ဒီ bot ဆီ `/hash 1234567890123456789` လို့ ပို့ပါ\n\n"
+                    "ပြီးရင် `/save` အလုပ်လုပ်မယ် (env/redeploy မလိုဘူး)"
+                )
+                return
+            ok, err = await persist_db_peer_hash(app, arg)
+            if ok:
+                global _resolved_channel
+                _resolved_channel = None
+                await message.reply_text(
+                    "✅ DB channel peer + hash ထည့်ပြီးပါပြီ။ `/save` ချက်ချင်းရိုက်လို့ရပါတယ်"
+                )
+            else:
+                await message.reply_text(f"❌ hash မှားပါတယ်: {err}")
             return
         if cmd in ("clear", "reset"):
             await dm_clear(message)
@@ -1234,38 +1268,56 @@ def run_web():
         logger.error(f"web server: {e}")
 
 
+def read_persisted_db_peer_hash():
+    try:
+        with open(DB_PEER_HASH_FILE, "r", encoding="utf-8") as fh:
+            return fh.read().strip()
+    except Exception:
+        return ""
+
+
+async def persist_db_peer_hash(client, hash_value):
+    s = str(FILTER_CHANNEL).strip()
+    if not FILTER_CHANNEL or not s.lstrip("-").isdigit():
+        return False, "FILTER_CHANNEL is not a valid channel id"
+    try:
+        await client.storage.update_peers(
+            [(int(s), int(hash_value), "channel", "", "")]
+        )
+        with open(DB_PEER_HASH_FILE, "w", encoding="utf-8") as fh:
+            fh.write(str(hash_value))
+        logger.info(f"DB channel peer + hash saved for {s} (len={len(str(hash_value))})")
+        return True, ""
+    except ValueError:
+        return False, "hash must be an integer (digits only, no quotes/prefix)"
+    except Exception as e:
+        return False, f"{type(e).__name__}: {e}"
+
+
 async def restore_db_peer(client):
     if not FILTER_CHANNEL:
         logger.error("restore_db_peer: FILTER_CHANNEL env MISSING — check Render env")
-        return False
-    if not DB_PEER_HASH:
-        logger.error(
-            "restore_db_peer: DB_PEER_HASH env NOT SET — /save cannot work until a fresh"
-            " hash is captured (post a message INTO the DB channel, copy the hash from the"
-            " 'DB channel post seen' log, set it as DB_PEER_HASH, then redeploy)"
-        )
         return False
     s = str(FILTER_CHANNEL).strip()
     if not s.lstrip("-").isdigit():
         logger.error(f"restore_db_peer: FILTER_CHANNEL is not a channel id ({s!r})")
         return False
-    try:
-        await client.storage.update_peers(
-            [(int(s), int(DB_PEER_HASH), "channel", "", "")]
+    hash_value = DB_PEER_HASH or read_persisted_db_peer_hash()
+    if not hash_value:
+        logger.error(
+            "restore_db_peer: no DB_PEER_HASH env and no persisted hash — post a message"
+            " INTO the DB channel (bot admin) so the hash is captured, or use /hash <access_hash>"
         )
+        return False
+    ok, err = await persist_db_peer_hash(client, hash_value)
+    if ok:
         logger.info(
-            "DB channel peer restored from DB_PEER_HASH env (hash len=%d)", len(DB_PEER_HASH)
+            "DB channel peer restored (env" if DB_PEER_HASH else
+            "DB channel peer restored (from persisted hash file)"
         )
         return True
-    except ValueError:
-        logger.error(
-            f"restore_db_peer: DB_PEER_HASH is not a number ({DB_PEER_HASH!r}) —"
-            " it must be the integer hash only, no quotes/prefix"
-        )
-        return False
-    except Exception as e:
-        logger.error(f"restore_db_peer: update_peers failed -> {type(e).__name__}: {e}")
-        return False
+    logger.error(f"restore_db_peer: {err}")
+    return False
 
 
 async def warmup_db_channel(client):
