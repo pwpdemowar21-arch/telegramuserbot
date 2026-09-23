@@ -15,6 +15,7 @@ except RuntimeError:
     asyncio.set_event_loop(loop)
 
 from pyrogram import Client, filters
+from pyrogram.errors import FloodWait
 from pyrogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 logging.basicConfig(
@@ -42,7 +43,7 @@ OMDB_API_KEY = os.environ.get("OMDB_API_KEY", "").strip()
 TMDB_API_KEY = os.environ.get("TMDB_API_KEY", "").strip()
 DATA_FILE = os.environ.get("DATA_FILE", "filters.json")
 DB_PEER_HASH = os.environ.get("DB_PEER_HASH", "").strip()
-BOT_VERSION = "v8"
+BOT_VERSION = "v9"
 
 URL_PATTERN = re.compile(r"(?:https?://|www\.|t\.me/)\S+", re.IGNORECASE)
 MYANMAR_PATTERN = re.compile(r"[\u1000-\u109F]")
@@ -1373,8 +1374,21 @@ async def warmup_db_channel(client):
         return False
 
 
+async def start_with_retry(client):
+    while True:
+        try:
+            await client.start()
+            return
+        except FloodWait as e:
+            logger.warning(f"FloodWait on start: waiting {e.value}s")
+            await asyncio.sleep(float(e.value) + 3)
+        except Exception:
+            logger.exception("start attempt failed, retrying in 20s")
+            await asyncio.sleep(20)
+
+
 async def async_main():
-    await app.start()
+    await start_with_retry(app)
     logger.info("Client started")
     await asyncio.sleep(0.5)
     try:
