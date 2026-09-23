@@ -1219,7 +1219,7 @@ async def do_save(rep):
                 }
                 store.add_movie(rec)
                 done += 1
-                await _status(f"⏳ **{i}/{total_entries}** ✅ #{num} 🎬 {title}")
+                await _status(f"⏳ **{i}/{total_entries}** ✅ {num} 🎬 {title}")
             except Exception as e:
                 errors.append(str(e))
                 logger.exception(f"save entry {i} failed")
