@@ -45,7 +45,7 @@ DB_PEER_HASH = os.environ.get("DB_PEER_HASH", "").strip()
 DB_PEER_HASH_FILE = os.path.join(
     tempfile.gettempdir(), "db_peer_hash.txt"
 )
-BOT_VERSION = "v22"
+BOT_VERSION = "v23"
 
 URL_PATTERN = re.compile(r"(?:https?://|www\.|t\.me/)\S+", re.IGNORECASE)
 MYANMAR_PATTERN = re.compile(r"[\u1000-\u109F]")
@@ -644,21 +644,36 @@ async def resolve_channel(client):
             f"resolve_channel: direct get_chat({s}) failed -> {type(e).__name__}: {e}"
         )
     try:
-        raw_id = cid if cid > 0 else cid + 1000000000000
+        raw_id = abs(cid) - 1000000000000
         res = await client.invoke(
             GetChannels(id=[InputChannel(channel_id=raw_id, access_hash=0)])
         )
-        await client.fetch_peers(res)
-        chat = await client.get_chat(cid)
-        _resolved_channel = chat.id
+        chats = getattr(res, "chats", None) or []
+        found = None
+        for c in chats:
+            if int(getattr(c, "id", 0)) == raw_id:
+                found = c
+                break
+        if found is None and chats:
+            found = chats[0]
+        if found is None:
+            raise ValueError("GetChannels returned no channels")
+        full_id = -(1000000000000 + int(found.id))
+        username = str(found.username or "")
+        await client.storage.update_peers(
+            [(full_id, int(found.access_hash), "channel", username, "")]
+        )
         try:
-            pp = await client.storage.get_peer_by_id(cid)
-            logger.info(
-                f"resolve_channel: GetChannels(access_hash=0) SUCCESS for {s} — "
-                f"bot is member/admin, real hash cached: {pp[1]}"
-            )
+            with open(DB_PEER_HASH_FILE, "w", encoding="utf-8") as fh:
+                fh.write(str(int(found.access_hash)))
         except Exception:
             pass
+        chat = await client.get_chat(full_id)
+        _resolved_channel = chat.id
+        logger.info(
+            f"resolve_channel: GetChannels OK → title={getattr(chat, 'title', '')!r} "
+            f"real access_hash cached for {full_id}"
+        )
         return chat.id
     except Exception as e2:
         logger.error(
@@ -670,7 +685,7 @@ async def resolve_channel(client):
             f"ဒါဆို bot က channel admin/member မဟုတ် (သို့) FILTER_CHANNEL ID မှား ဖြစ်နေတယ်။\n"
             f"1) DB channel ထဲ မက်ဆေ့တစ်ခုခု post ထည့်ပြီး 5 စက္ကန့်စောင့်ပြီး `/save` ထပ်ရိုက်ပါ\n"
             f"2) မရသေးရင် bot ကို channel admin ထပ်သေချာထည့်ပြီး `/save` ထပ်ရိုက်ပါ\n"
-            f"\n(error: {e2})"
+            f"\n(error: {type(e2).__name__}: {e2})"
         ) from e2
 
 
