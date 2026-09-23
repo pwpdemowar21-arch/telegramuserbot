@@ -545,85 +545,83 @@ HELP_TEXT = (
 )
 
 
-@app.on_message(filters.command(["start", "help"]))
-async def start_help(_, message: Message):
-    args = message.text.split()
-    if len(args) > 1:
-        keyword = " ".join(args[1:])
-        rec = find_best(store.all_movies(), keyword)
-        if rec and isinstance(rec, dict) and "multi" in rec:
-            matches = rec["multi"]
-            lines = [f"{m.get('num')}. {m.get('title')}" for m in matches[:50]]
-            await message.reply_text(
-                f"🔍 `{keyword}` Country ထဲမှာ **{len(matches)}** ခု တွေ့ပါတယ်:\n\n"
-                + "\n".join(lines)
-            )
-            return
-        if rec:
-            await send_rec_to_chat(message.chat.id, rec)
-            return
-        await message.reply_text("⚠️ ဒီဇာတ်ကားကို ရှာမတွေ့ပါဘူး။")
-        return
-    await message.reply_text(HELP_TEXT)
+def parse_cmd(text):
+    if not text or not text.startswith("/"):
+        return "", ""
+    parts = text.split(maxsplit=1)
+    cmd = parts[0].lstrip("/").lower().split("@")[0]
+    arg = parts[1].strip() if len(parts) > 1 else ""
+    return cmd, arg
 
 
-@app.on_message(filters.command(["stats", "count", "debug"]))
-async def stats_cmd(_, message: Message):
-    if ALLOWED_USERS and (not message.from_user or message.from_user.id not in ALLOWED_USERS):
-        return
-    if message.command and message.command[0] == "debug":
-        lines = [
-            "🧪 **Debug info**",
-            f"• API_ID: `{'set' if API_ID else 'MISSING'}`",
-            f"• API_HASH: `{'set' if API_HASH else 'MISSING'}`",
-            f"• BOT_TOKEN: `{'set (' + BOT_TOKEN[:8] + '...)' if BOT_TOKEN else 'MISSING'}`",
-            f"• ALLOWED_USERS: `{ALLOWED_USERS}`",
-            f"• FILTER_CHANNEL: `{FILTER_CHANNEL or 'MISSING'}`",
-            f"• GROUPS: `{GROUPS}`",
-            f"• MongoDB: `{'ON' if store.mongo else 'JSON (filters.json)'}`",
-            f"• TMDB: `{'set' if TMDB_API_KEY else 'no'}` / OMDB: `{'set' if OMDB_API_KEY else 'no'}`",
-            f"• DB movies: `{store.count()}`",
-            f"• pending: `{len(pending)}`",
-        ]
-        await message.reply_text("\n".join(lines))
-        return
+async def dm_stats(rep):
     cnt = store.count()
-    await message.reply_text(
+    await rep.reply_text(
         f"📊 သိမ်းထားတဲ့ movie ဦးရေ: **{cnt}**\n"
         f"⏳ pending (မသိမ်းရသေး): **{len(pending)}** post"
     )
 
 
-@app.on_message(filters.command(["clear", "reset"]))
-async def clear_cmd(_, message: Message):
-    if ALLOWED_USERS and (not message.from_user or message.from_user.id not in ALLOWED_USERS):
-        return
+async def dm_debug(rep):
+    lines = [
+        "🧪 **Debug info**",
+        f"• API_ID: `{'set' if API_ID else 'MISSING'}`",
+        f"• API_HASH: `{'set' if API_HASH else 'MISSING'}`",
+        f"• BOT_TOKEN: `{'set (' + BOT_TOKEN[:8] + '...)' if BOT_TOKEN else 'MISSING'}`",
+        f"• ALLOWED_USERS: `{ALLOWED_USERS}`",
+        f"• FILTER_CHANNEL: `{FILTER_CHANNEL or 'MISSING'}`",
+        f"• GROUPS: `{GROUPS}`",
+        f"• MongoDB: `{'ON' if store.mongo else 'JSON (filters.json)'}`",
+        f"• TMDB: `{'set' if TMDB_API_KEY else 'no'}` / OMDB: `{'set' if OMDB_API_KEY else 'no'}`",
+        f"• DB movies: `{store.count()}`",
+        f"• pending: `{len(pending)}`",
+    ]
+    await rep.reply_text("\n".join(lines))
+
+
+async def dm_clear(rep):
     global pending, current_tag
     pending = []
     current_tag = ""
-    if message.from_user and message.from_user.id in buffer_status:
+    uid = rep.from_user.id if (rep.from_user and hasattr(rep, "from_user")) else None
+    if uid and uid in buffer_status:
         try:
-            await buffer_status[message.from_user.id].delete()
+            await buffer_status[uid].delete()
         except Exception:
             pass
-        buffer_status.pop(message.from_user.id, None)
+        buffer_status.pop(uid, None)
     store.clear_pending()
-    await message.reply_text("🧹 စာရင်းရှင်းပြီးပါပြီ။ အသစ်တွေစတင်ပို့နိုင်ပါတယ်။")
+    await rep.reply_text("🧹 စာရင်းရှင်းပြီးပါပြီ။ အသစ်တွေစတင်ပို့နိုင်ပါတယ်။")
 
 
-@app.on_message(filters.command(["tag", "cat", "country"]))
-async def tag_cmd(_, message: Message):
-    if ALLOWED_USERS and (not message.from_user or message.from_user.id not in ALLOWED_USERS):
-        return
+async def dm_tag(rep, arg):
     global current_tag
-    val = message.text.split(maxsplit=1)
-    if len(val) < 2 or not val[1].strip():
-        await message.reply_text("ဥပမာ: /tag korean သို့မဟုတ် /tag thailand")
+    if not arg:
+        await rep.reply_text("ဥပမာ: /tag korean သို့မဟုတ် /tag thailand")
         return
-    raw = val[1].strip().lower().split()[0]
-    tag = raw if raw.startswith("#") else "#" + raw
-    current_tag = tag
-    await message.reply_text(f"🏷️ Country tag သတ်မှတ်ပြီးပါပြီ: **{tag}**\nPost တွေပို့ပြီး /save ရိုက်ပါ")
+    raw = arg.strip().lower().split()[0]
+    current_tag = raw if raw.startswith("#") else "#" + raw
+    await rep.reply_text(f"🏷️ Country tag သတ်မှတ်ပြီးပါပြီ: **{current_tag}**\nPost တွေပို့ပြီး /save ရိုက်ပါ")
+
+
+async def dm_admin(rep):
+    logger.info("admin_cmd triggered")
+    try:
+        await rep.reply_text(
+            "👑 **Admin Menu** - အောက်က ခလုတ်တွေ နှိပ်ပြီး အလုပ်လုပ်လို့ရပါတယ်",
+            reply_markup=ADMIN_MENU,
+        )
+    except Exception:
+        logger.exception("admin reply_markup failed")
+        await rep.reply_text(
+            "👑 **Admin Menu** (plain text)\n\n"
+            "• 💾 **/save** - ပို့ထားတဲ့ post များကို သိမ်းရန်\n"
+            "• 🧹 **/clear** - စာရင်းရှင်းရန်\n"
+            "• 📊 **/stats** - စာရင်းကြည့်ရန်\n"
+            "• 🧪 **/debug** - config စစ်ရန်\n"
+            "• 🏷️ **/tag korean** - ကိုယ်တိုင်နိုင်ငံ tag\n\n"
+            "Post ပို့နည်း: poster/ဇာတ်ညွှန်း/video forward ပို့ပြီး /save"
+        )
 
 
 @app.on_message(
@@ -687,16 +685,64 @@ def pending_receipt(pending):
     return "\n".join(lines)
 
 
-@app.on_message(ADMIN_FILTER & filters.private)
-async def buffer_messages(_, message: Message):
+@app.on_message(filters.private)
+async def dm_router(_, message: Message):
+    if ALLOWED_USERS and (not message.from_user or message.from_user.id not in ALLOWED_USERS):
+        return
     global pending, current_tag
     text = (message.text or "").strip()
+
     if text.startswith("/"):
+        cmd, arg = parse_cmd(text)
+        logger.info(f"dm cmd: /{cmd} arg={arg!r}")
+
+        if cmd in ("start", "help"):
+            if arg:
+                keyword = arg.strip()
+                rec = find_best(store.all_movies(), keyword)
+                if rec and isinstance(rec, dict) and "multi" in rec:
+                    matches = rec["multi"]
+                    lines = [f"{m.get('num')}. {m.get('title')}" for m in matches[:50]]
+                    await message.reply_text(
+                        f"🔍 `{keyword}` Country ထဲမှာ **{len(matches)}** ခု တွေ့ပါတယ်:\n\n" + "\n".join(lines)
+                    )
+                    return
+                if rec:
+                    await send_rec_to_chat(message.chat.id, rec)
+                    return
+                await message.reply_text("⚠️ ဒီဇာတ်ကားကို ရှာမတွေ့ပါဘူး။")
+                return
+            await message.reply_text(HELP_TEXT)
+            return
+
+        if cmd in ("stats", "count"):
+            await dm_stats(message)
+            return
+        if cmd == "debug":
+            await dm_debug(message)
+            return
+        if cmd in ("clear", "reset"):
+            await dm_clear(message)
+            return
+        if cmd in ("tag", "cat", "country"):
+            await dm_tag(message, arg)
+            return
+        if cmd == "admin":
+            await dm_admin(message)
+            return
+        if cmd == "save":
+            await do_save(message)
+            return
+        if cmd == "ping":
+            await message.reply_text("✅ pong - bot အလုပ်လုပ်နေပါတယ်")
+            return
         return
+
     if text.startswith("#") and " " not in text:
         current_tag = text.lower()
         await message.reply_text(f"🏷️ Country tag သတ်မှတ်ပြီးပါပြီ: **{current_tag}**\nPost တွေပို့ပြီး /save ရိုက်ပါ")
         return
+
     attr, _ = msg_media_file(message)
     if not attr and not text:
         return
@@ -911,11 +957,6 @@ async def do_save(rep):
         await _status(f"❌ သိမ်းရာမှာ အမှားဖြစ်သွားပါတယ်: {e}")
 
 
-@app.on_message(filters.command("save") & filters.private & ADMIN_FILTER)
-async def save_cmd(_, message: Message):
-    await do_save(message)
-
-
 ADMIN_MENU = InlineKeyboardMarkup(
     [
         [InlineKeyboardButton("📥 Post ပို့နည်း", callback_data="admin_help")],
@@ -932,27 +973,6 @@ ADMIN_MENU = InlineKeyboardMarkup(
         ],
     ]
 )
-
-
-@app.on_message(filters.command("admin") & filters.private & ADMIN_FILTER)
-async def admin_cmd(_, message: Message):
-    logger.info("admin_cmd triggered")
-    try:
-        await message.reply_text(
-            "👑 **Admin Menu** - အောက်က ခလုတ်တွေ နှိပ်ပြီး အလုပ်လုပ်လို့ရပါတယ်",
-            reply_markup=ADMIN_MENU,
-        )
-    except Exception:
-        logger.exception("admin_cmd reply_markup failed")
-        await message.reply_text(
-            "👑 **Admin Menu** (plain text - keyboard error ဖြစ်နေလို့)\n\n"
-            "• 💾 **/save** - ပို့ထားတဲ့ post များကို သိမ်းရန်\n"
-            "• 🧹 **/clear** - စာရင်းရှင်းရန်\n"
-            "• 📊 **/stats** - စာရင်းကြည့်ရန်\n"
-            "• 🧪 **/debug** - config စစ်ရန်\n"
-            "• 🏷️ **/tag korean** - ကိုယ်တိုင်နိုင်ငံ tag\n\n"
-            "Post ပို့နည်း: poster/ဇာတ်ညွှန်း/video forward ပို့ပြီး /save"
-        )
 
 
 @app.on_callback_query(ADMIN_FILTER)
