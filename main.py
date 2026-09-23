@@ -15,7 +15,7 @@ except RuntimeError:
     asyncio.set_event_loop(loop)
 
 from pyrogram import Client, filters
-from pyrogram.types import Message
+from pyrogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 logging.basicConfig(
     level=logging.INFO,
@@ -31,6 +31,7 @@ ALLOWED_USERS = [
     for x in os.environ.get("ALLOWED_USERS", "").split(",")
     if x.strip().isdigit()
 ]
+ADMIN_FILTER = filters.user(ALLOWED_USERS) if ALLOWED_USERS else filters.all
 FILTER_CHANNEL = os.environ.get("FILTER_CHANNEL", "").strip()
 GROUPS = [g.strip() for g in os.environ.get("GROUPS", "").split(",") if g.strip()]
 MONGODB_URI = os.environ.get("MONGODB_URI", "").strip()
@@ -519,6 +520,7 @@ HELP_TEXT = (
     "• Poster(ပုံ) နှင့် movie(video) နှင့် ဇာတ်ညွှန်းတွေ အကုန်ပို့ပါ\n"
     "• /tag <country> - နိုင်ငံ hashtag သတ်မှတ်ပါ (ဥပမာ /tag korean)\n"
     "• ပြီးရင် /save ရိုက်ပါ - နံပါတ်စဉ်နဲ့ DB channel ထဲ သိမ်းပေးမယ်\n"
+    "• /admin - Admin Menu (ခလုတ်တွေနဲ့ အလုပ်လုပ်လို့ရတယ်)\n"
     "• /clear - စာရင်းရှင်းပြီး အသစ်စတင်မယ်\n\n"
     "🔍 **Group ထဲကလူတွေ (Search):**\n"
     "• `movie <နာမည်>` ရိုက်ရှာရင် movie file ပို့ပေးမယ်\n"
@@ -552,7 +554,7 @@ async def start_help(_, message: Message):
 
 @app.on_message(filters.command(["stats", "count", "debug"]))
 async def stats_cmd(_, message: Message):
-    if message.from_user and message.from_user.id not in ALLOWED_USERS:
+    if ALLOWED_USERS and (not message.from_user or message.from_user.id not in ALLOWED_USERS):
         return
     if message.command and message.command[0] == "debug":
         lines = [
@@ -579,18 +581,24 @@ async def stats_cmd(_, message: Message):
 
 @app.on_message(filters.command(["clear", "reset"]))
 async def clear_cmd(_, message: Message):
-    if message.from_user and message.from_user.id not in ALLOWED_USERS:
+    if ALLOWED_USERS and (not message.from_user or message.from_user.id not in ALLOWED_USERS):
         return
     global pending, current_tag
     pending = []
     current_tag = ""
+    if message.from_user and message.from_user.id in buffer_status:
+        try:
+            await buffer_status[message.from_user.id].delete()
+        except Exception:
+            pass
+        buffer_status.pop(message.from_user.id, None)
     store.clear_pending()
     await message.reply_text("🧹 စာရင်းရှင်းပြီးပါပြီ။ အသစ်တွေစတင်ပို့နိုင်ပါတယ်။")
 
 
 @app.on_message(filters.command(["tag", "cat", "country"]))
 async def tag_cmd(_, message: Message):
-    if message.from_user and message.from_user.id not in ALLOWED_USERS:
+    if ALLOWED_USERS and (not message.from_user or message.from_user.id not in ALLOWED_USERS):
         return
     global current_tag
     val = message.text.split(maxsplit=1)
@@ -605,7 +613,7 @@ async def tag_cmd(_, message: Message):
 
 @app.on_message(
     filters.chat(FILTER_CHANNEL)
-    & filters.user(ALLOWED_USERS)
+& ADMIN_FILTER
     & (filters.media | filters.text)
     & ~filters.command(["start", "help", "stats", "count", "clear", "save"])
 )
@@ -641,7 +649,10 @@ async def handle_channel_direct(_, message: Message):
             logger.error(f"repost: {e}")
 
 
-@app.on_message(filters.user(ALLOWED_USERS) & filters.private)
+buffer_status = {}
+
+
+@app.on_message(ADMIN_FILTER & filters.private)
 async def buffer_messages(_, message: Message):
     global pending, current_tag
     text = (message.text or "").strip()
@@ -656,28 +667,35 @@ async def buffer_messages(_, message: Message):
         return
     pending.append({"msg": message, "chat": str(message.chat.id), "msg_id": message.id})
     total = len(pending)
-    await message.reply_text(
-        f"📥 {total} ခု လက်ခံထားပါပြီ။\n"
-        f"ဆက်ပို့ပါ (poster/စာသား/video) - ပြီးရင် /save ရိုက်ပါ"
-    )
+    status = f"📥 **{total} ခု** လက်ခံထားပါပြီ။\n\nဆက်ပို့ပါ (poster/စာသား/video) - ပြီးရင် **/save** သို့မဟုတ် Admin Menu မှ Save နှိပ်ပါ"
+    try:
+        old = buffer_status.get(message.from_user.id) if message.from_user else None
+        if old:
+            await old.edit_text(status)
+        else:
+            sm = await message.reply_text(status)
+            if message.from_user:
+                buffer_status[message.from_user.id] = sm
+    except Exception as e:
+        logger.error(f"buffer status: {e}")
 
 
-@app.on_message(filters.command("save") & filters.private & filters.user(ALLOWED_USERS))
-async def save_cmd(_, message: Message):
+async def do_save(rep):
     global pending
-    logger.info(f"save_cmd triggered by {message.from_user.id if message.from_user else '?'}, pending={len(pending)}")
+    uid = rep.from_user.id if (rep.from_user and hasattr(rep, "from_user")) else None
     try:
         if not pending:
-            await message.reply_text(
+            await rep.reply_text(
                 "📝 Post တွေ မရောက်သေးပါဘူး။\n"
-                "Poster/စာသား/video တွေ forward ပို့ပြီးမှ /save ရိုက်ပါ။\n"
-                "(မင်း /stats ရိုက်ပြီး pending အရေအတွက် ကြည့်လို့ရတယ်)"
+                "Poster/စာသား/video တွေ forward ပို့ပြီးမှ Save နှိပ်ပါ။\n"
+                "(📊 /stats ရိုက်ပြီး pending အရေအတွက် ကြည့်လို့ရတယ်)"
             )
             return
     except Exception:
         pass
 
-    progress_msg = await message.reply_text(f"⏳ သိမ်းနေပါပြီ... ({len(pending)} ခု)")
+    logger.info(f"save: started by {uid}, pending={len(pending)}")
+    progress_msg = await rep.reply_text(f"⏳ သိမ်းနေပါပြီ... ({len(pending)} ခု)")
 
     async def pace():
         await asyncio.sleep(3)
@@ -777,21 +795,125 @@ async def save_cmd(_, message: Message):
         }
         store.add_movie(rec)
         pending = []
-        await message.reply_text(
+        if uid and uid in buffer_status:
+            try:
+                await buffer_status[uid].delete()
+            except Exception:
+                pass
+            buffer_status.pop(uid, None)
+        await progress_msg.edit_text(
             f"✅ **#{num}**  သိမ်းပြီးပါပြီ!\n"
             f"🎬 {title}\n"
             f"{tags}\n"
             f"📊 စုစုပေါင်း: {store.count()}"
         )
     except Exception as e:
-        logger.exception("save_cmd failed")
+        logger.exception("save failed")
         try:
             await progress_msg.edit_text(f"❌ သိမ်းရာမှာ အမှားဖြစ်သွားပါတယ်: {e}")
         except Exception:
             try:
-                await message.reply_text(f"❌ သိမ်းရာမှာ အမှားဖြစ်သွားပါတယ်: {e}")
+                await rep.reply_text(f"❌ သိမ်းရာမှာ အမှားဖြစ်သွားပါတယ်: {e}")
             except Exception:
                 pass
+
+
+@app.on_message(filters.command("save") & filters.private & ADMIN_FILTER)
+async def save_cmd(_, message: Message):
+    await do_save(message)
+
+
+ADMIN_MENU = InlineKeyboardMarkup(
+    [
+        [InlineKeyboardButton("📥 Post ပို့နည်း", callback_data="admin_help")],
+        [
+            InlineKeyboardButton("💾 Save", callback_data="admin_save"),
+            InlineKeyboardButton("🧹 Clear", callback_data="admin_clear"),
+        ],
+        [
+            InlineKeyboardButton("📊 Stats", callback_data="admin_stats"),
+            InlineKeyboardButton("🧪 Debug", callback_data="admin_debug"),
+        ],
+        [
+            InlineKeyboardButton("🏷️ Tag သတ်မှတ်", callback_data="admin_tag"),
+        ],
+    ]
+)
+
+
+@app.on_message(filters.command("admin") & filters.private & ADMIN_FILTER)
+async def admin_cmd(_, message: Message):
+    await message.reply_text(
+        "👑 **Admin Menu** - အောက်က ခလုတ်တွေ နှိပ်ပြီး အလုပ်လုပ်လို့ရပါတယ်",
+        reply_markup=ADMIN_MENU,
+    )
+
+
+@app.on_callback_query(ADMIN_FILTER)
+async def admin_menu_cb(client: Client, cb: CallbackQuery):
+    data = cb.data
+    await cb.answer()
+    msg = cb.message
+
+    if data == "admin_help":
+        await msg.edit_text(
+            "📥 **Post ပို့နည်း:**\n\n"
+            "1. Poster ပုံ/စာသား/video တွေကို ဒီ bot ဆီ forward ပို့ပါ\n"
+            "2. 📥 အခြေအနေမှာ လက်ခံရရှိကြောင်း ပြမယ်\n"
+            "3. အကုန်ပို့ပြီးရင် **💾 Save** နှိပ်ပါ\n"
+            "4. DB channel မှာ နံပါတ်စဉ်နဲ့ သိမ်းပြီး ✅ ပြန်ပြမယ်\n\n"
+            "🏷️ Tag: #korean စသည်ဖြင့် ကိုယ်တိုင်သတ်မှတ်ချင်ရင် /tag korean ရိုက်ပါ",
+            reply_markup=ADMIN_MENU,
+        )
+        return
+
+    if data == "admin_save":
+        await msg.edit_text("💾 စတင်နေပါပြီ...")
+        await do_save(msg)
+        return
+
+    if data == "admin_clear":
+        if ALLOWED_USERS and (not msg.from_user or msg.from_user.id not in ALLOWED_USERS):
+            return
+        global pending, current_tag
+        pending = []
+        current_tag = ""
+        store.clear_pending()
+        await msg.edit_text("🧹 စာရင်းရှင်းပြီးပါပြီ။\n📥 Post အသစ်တွေ စတင်ပို့နိုင်ပါပြီ။", reply_markup=ADMIN_MENU)
+        return
+
+    if data == "admin_stats":
+        await msg.edit_text(
+            f"📊 သိမ်းထားတဲ့ movie ဦးရေ: **{store.count()}**\n"
+            f"⏳ pending: **{len(pending)}** post",
+            reply_markup=ADMIN_MENU,
+        )
+        return
+
+    if data == "admin_debug":
+        lines = [
+            "🧪 **Debug info**",
+            f"• API_ID: `{'set' if API_ID else 'MISSING'}`",
+            f"• BOT_TOKEN: `{'set (' + BOT_TOKEN[:8] + '...)' if BOT_TOKEN else 'MISSING'}`",
+            f"• ALLOWED_USERS: `{ALLOWED_USERS}`",
+            f"• FILTER_CHANNEL: `{FILTER_CHANNEL or 'MISSING'}`",
+            f"• GROUPS: `{GROUPS}`",
+            f"• MongoDB: `{'ON' if store.mongo else 'JSON (filters.json)'}`",
+            f"• TMDB: `{'set' if TMDB_API_KEY else 'no'}` / OMDB: `{'set' if OMDB_API_KEY else 'no'}`",
+            f"• DB movies: `{store.count()}`",
+            f"• pending: `{len(pending)}`",
+        ]
+        await msg.edit_text("\n".join(lines), reply_markup=ADMIN_MENU)
+        return
+
+    if data == "admin_tag":
+        await msg.edit_text(
+            "🏷️ Country tag ကိုယ်တိုင်သတ်မှတ်ရန်: `/tag korean` စသည်ဖြင့် ရိုက်ပါ။\n"
+            "သို့မဟုတ် Post မပို့ခင် `#korean` ဆိုပြီး သီးသန့် message ပို့ပါ။\n"
+            "မသတ်မှတ်ရင် bot က TMDb/OMDb/keyword ကနေ အလိုအလျောက် ရှာပါတယ်။",
+            reply_markup=ADMIN_MENU,
+        )
+        return
 
 
 async def send_rec_to_chat(chat_id, rec):
@@ -832,7 +954,7 @@ async def send_rec_to_chat(chat_id, rec):
     & ~filters.command(["start", "help", "stats", "count"])
 )
 async def group_handler(_, message: Message):
-    is_admin = bool(message.from_user and message.from_user.id in ALLOWED_USERS)
+    is_admin = bool(message.from_user and (not ALLOWED_USERS or message.from_user.id in ALLOWED_USERS))
 
     if not is_admin:
         text = message.text or message.caption or ""
