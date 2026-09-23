@@ -14,7 +14,7 @@ except RuntimeError:
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
 
-from pyrogram import Client, filters
+from pyrogram import Client, filters, idle
 from pyrogram.errors import FloodWait
 from pyrogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
@@ -43,7 +43,7 @@ OMDB_API_KEY = os.environ.get("OMDB_API_KEY", "").strip()
 TMDB_API_KEY = os.environ.get("TMDB_API_KEY", "").strip()
 DATA_FILE = os.environ.get("DATA_FILE", "filters.json")
 DB_PEER_HASH = os.environ.get("DB_PEER_HASH", "").strip()
-BOT_VERSION = "v9"
+BOT_VERSION = "v10"
 
 URL_PATTERN = re.compile(r"(?:https?://|www\.|t\.me/)\S+", re.IGNORECASE)
 MYANMAR_PATTERN = re.compile(r"[\u1000-\u109F]")
@@ -1387,7 +1387,7 @@ async def start_with_retry(client):
             await asyncio.sleep(20)
 
 
-async def async_main():
+async def bootstrap():
     await start_with_retry(app)
     logger.info("Client started")
     await asyncio.sleep(0.5)
@@ -1399,8 +1399,7 @@ async def async_main():
             await warmup_db_channel(app)
     except Exception as e:
         logger.error(f"peer setup: {e}")
-    while True:
-        await asyncio.sleep(3600)
+    await idle()
 
 
 if __name__ == "__main__":
@@ -1412,4 +1411,5 @@ if __name__ == "__main__":
         raise SystemExit("FILTER_CHANNEL or SEARCH_CHANNELS env var required")
     threading.Thread(target=run_web, daemon=True).start()
     logger.info("Starting Movie Vault Bot...")
-    asyncio.run(async_main())
+    loop = asyncio.get_event_loop()
+    loop.run_until_complete(bootstrap())
