@@ -676,6 +676,7 @@ async def dm_clear(rep):
         except Exception:
             pass
         buffer_status.pop(uid, None)
+    cancel_buffer_status(uid)
     store.clear_pending()
     await rep.reply_text("🧹 စာရင်းရှင်းပြီးပါပြီ။ အသစ်တွေစတင်ပို့နိုင်ပါတယ်။")
 
@@ -752,6 +753,46 @@ if FILTER_CHANNEL:
 
 
 buffer_status = {}
+_status_tasks = {}
+
+
+def buffer_status_text(pending):
+    total = len(pending)
+    list_text, summary = pending_receipt(pending)
+    return (
+        f"📥 ဖိုင်များ လက်ခံပြီးပါပြီ — **{total} ခု**\n\n"
+        f"📦 {summary}\n\n"
+        f"{list_text}\n\n"
+        f"ဆက်ပို့ပါ — ပြီးရင် **/save** သို့မဟုတ် Admin Menu မှ Save နှိပ်ပါ"
+    )
+
+
+def schedule_buffer_status(uid):
+    task = _status_tasks.get(uid)
+    if task and not task.done():
+        task.cancel()
+
+    async def worker():
+        try:
+            await asyncio.sleep(1.0)
+            msg = buffer_status.get(uid)
+            if msg is None:
+                return
+            await msg.edit_text(buffer_status_text(pending))
+        except Exception as e:
+            logger.error(f"buffer status debounce: {e}")
+        finally:
+            if _status_tasks.get(uid) is asyncio.current_task():
+                _status_tasks.pop(uid, None)
+
+    _status_tasks[uid] = asyncio.create_task(worker())
+
+
+def cancel_buffer_status(uid):
+    task = _status_tasks.get(uid)
+    if task and not task.done():
+        task.cancel()
+    _status_tasks.pop(uid, None)
 
 
 def pending_receipt(pending):
@@ -839,22 +880,16 @@ async def dm_router(_, message: Message):
     if not attr and not text:
         return
     pending.append({"msg": message, "chat": str(message.chat.id), "msg_id": message.id})
-    total = len(pending)
-    list_text, summary = pending_receipt(pending)
-    status = (
-        f"📥 ဖိုင်များ လက်ခံပြီးပါပြီ — **{total} ခု**\n\n"
-        f"📦 {summary}\n\n"
-        f"{list_text}\n\n"
-        f"ဆက်ပို့ပါ — ပြီးရင် **/save** သို့မဟုတ် Admin Menu မှ Save နှိပ်ပါ"
-    )
+    uid = message.from_user.id if message.from_user else None
+    if not uid:
+        return
     try:
-        old = buffer_status.get(message.from_user.id) if message.from_user else None
-        if old:
-            await old.edit_text(status)
+        old = buffer_status.get(uid)
+        if old is None:
+            sm = await message.reply_text(buffer_status_text(pending))
+            buffer_status[uid] = sm
         else:
-            sm = await message.reply_text(status)
-            if message.from_user:
-                buffer_status[message.from_user.id] = sm
+            schedule_buffer_status(uid)
     except Exception as e:
         logger.error(f"buffer status: {e}")
 
@@ -1037,6 +1072,7 @@ async def do_save(rep):
             except Exception:
                 pass
             buffer_status.pop(uid, None)
+        cancel_buffer_status(uid)
 
         msg = f"✅ **{done} ခု** သိမ်းပြီးပါပြီ!"
         if first_num is not None:
