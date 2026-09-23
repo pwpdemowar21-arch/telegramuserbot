@@ -39,7 +39,7 @@ OMDB_API_KEY = os.environ.get("OMDB_API_KEY", "").strip()
 TMDB_API_KEY = os.environ.get("TMDB_API_KEY", "").strip()
 DATA_FILE = os.environ.get("DATA_FILE", "filters.json")
 DB_PEER_HASH = os.environ.get("DB_PEER_HASH", "").strip()
-BOT_VERSION = "v16"
+BOT_VERSION = "v17"
 
 URL_PATTERN = re.compile(r"(?:https?://|www\.|t\.me/)\S+", re.IGNORECASE)
 MYANMAR_PATTERN = re.compile(r"[\u1000-\u109F]")
@@ -619,11 +619,15 @@ async def resolve_channel(client):
         raise ValueError("FILTER_CHANNEL env var MISSING")
     s = str(ref).strip()
     try:
-        if s.lstrip("-").isdigit():
-            chat = await client.get_chat(int(s))
-        else:
-            chat = await client.get_chat(s)
+        search_ref = int(s) if s.lstrip("-").isdigit() else s
+        try:
+            cached = await client.storage.get_peer_by_id(int(search_ref))
+            logger.info(f"resolve_channel: target {s} -> cached peer {cached}")
+        except Exception:
+            logger.warning(f"resolve_channel: target {s} NOT in storage (never saw channel)")
+        chat = await client.get_chat(search_ref)
     except Exception as e:
+        logger.error(f"resolve_channel: get_chat({s}) failed -> {type(e).__name__}: {e}")
         hint = ""
         if "Peer id invalid" in str(e) or "peer id" in str(e).lower():
             hint = (
@@ -719,6 +723,7 @@ async def dm_debug(rep):
         f"• BOT_TOKEN: `{'set (' + BOT_TOKEN[:8] + '...)' if BOT_TOKEN else 'MISSING'}`",
         f"• ALLOWED_USERS: `{ALLOWED_USERS}`",
         f"• FILTER_CHANNEL: `{FILTER_CHANNEL or 'MISSING'}`",
+        f"• DB_PEER_HASH env: `{'SET (len=' + str(len(DB_PEER_HASH)) + ')' if DB_PEER_HASH else 'NOT SET'}`",
         chan_line,
         hash_line,
         f"• MongoDB: `{'ON' if store.mongo else 'JSON (filters.json)'}`",
@@ -1230,19 +1235,36 @@ def run_web():
 
 
 async def restore_db_peer(client):
-    if not FILTER_CHANNEL or not DB_PEER_HASH:
+    if not FILTER_CHANNEL:
+        logger.error("restore_db_peer: FILTER_CHANNEL env MISSING — check Render env")
+        return False
+    if not DB_PEER_HASH:
+        logger.error(
+            "restore_db_peer: DB_PEER_HASH env NOT SET — /save cannot work until a fresh"
+            " hash is captured (post a message INTO the DB channel, copy the hash from the"
+            " 'DB channel post seen' log, set it as DB_PEER_HASH, then redeploy)"
+        )
         return False
     s = str(FILTER_CHANNEL).strip()
     if not s.lstrip("-").isdigit():
+        logger.error(f"restore_db_peer: FILTER_CHANNEL is not a channel id ({s!r})")
         return False
     try:
         await client.storage.update_peers(
             [(int(s), int(DB_PEER_HASH), "channel", "", "")]
         )
-        logger.info("DB channel peer restored from DB_PEER_HASH env")
+        logger.info(
+            "DB channel peer restored from DB_PEER_HASH env (hash len=%d)", len(DB_PEER_HASH)
+        )
         return True
+    except ValueError:
+        logger.error(
+            f"restore_db_peer: DB_PEER_HASH is not a number ({DB_PEER_HASH!r}) —"
+            " it must be the integer hash only, no quotes/prefix"
+        )
+        return False
     except Exception as e:
-        logger.error(f"restore peer: {e}")
+        logger.error(f"restore_db_peer: update_peers failed -> {type(e).__name__}: {e}")
         return False
 
 
@@ -1270,6 +1292,12 @@ async def start_with_retry(client):
 
 
 async def bootstrap():
+    logger.info(
+        "bootstrap v%s: FILTER_CHANNEL=%r DB_PEER_HASH=%s",
+        BOT_VERSION,
+        FILTER_CHANNEL or "MISSING",
+        f"SET(len={len(DB_PEER_HASH)})" if DB_PEER_HASH else "NOT SET",
+    )
     await start_with_retry(app)
     logger.info("Client started")
     await asyncio.sleep(0.5)
