@@ -704,6 +704,40 @@ async def buffer_messages(_, message: Message):
         logger.error(f"buffer status: {e}")
 
 
+def build_entries(msgs):
+    msgs = sorted(msgs, key=lambda x: x.id)
+    entries = []
+    cur = None
+    last_gid = None
+    for m in msgs:
+        attr, _ = msg_media_file(m)
+        gid = getattr(m, "media_group_id", None)
+        same_group = gid is not None and last_gid is not None and gid == last_gid
+        if attr in ("photo", "video", "document"):
+            if cur is None or not same_group:
+                if cur is not None:
+                    entries.append(cur)
+                cur = {"poster": None, "videos": [], "texts": [], "extra": []}
+                last_gid = gid
+                if attr == "photo":
+                    cur["poster"] = m
+                else:
+                    cur["videos"].append(m)
+            else:
+                if attr == "photo":
+                    cur["extra"].append(m)
+                else:
+                    cur["videos"].append(m)
+        else:
+            if cur is None:
+                cur = {"poster": None, "videos": [], "texts": [], "extra": []}
+            if m.text:
+                cur["texts"].append(m.text or "")
+    if cur is not None:
+        entries.append(cur)
+    return entries
+
+
 async def do_save(rep):
     global pending
     uid = rep.from_user.id if (rep.from_user and hasattr(rep, "from_user")) else None
@@ -735,102 +769,102 @@ async def do_save(rep):
         pass
 
     logger.info(f"save: started by {uid}, pending={len(pending)}")
-    await _status(f"⏳ သိမ်းနေပါပြီ... ({len(pending)} ခု)")
 
     async def pace():
         await asyncio.sleep(3)
 
     try:
-        msgs = [p["msg"] for p in pending if p.get("msg")]
+        entries = build_entries([p["msg"] for p in pending if p.get("msg")])
+        total_entries = len(entries)
+        if not entries:
+            await _status("📝 Post တွေ မရောက်သေးပါဘူး။")
+            return
 
-        poster = None
-        videos = []
-        texts = []
-        for m in sorted(msgs, key=lambda x: x.id):
-            attr, _ = msg_media_file(m)
-            if attr == "photo" and poster is None:
-                poster = m
-            elif attr in ("video", "document"):
-                videos.append(m)
-            elif m.text:
-                texts.append(m.text or "")
-
-        raw_synopsis = ""
-        if videos and (videos[0].caption or "").strip():
-            raw_synopsis = videos[0].caption
-        elif poster and (poster.caption or "").strip():
-            raw_synopsis = poster.caption
-        elif texts:
-            raw_synopsis = "\n".join(texts)
-
-        synopsis = clean_text(raw_synopsis)
-        title = extract_title(synopsis) or extract_title(raw_synopsis) or "Unknown"
-        num = store.next_num()
-        country_tag = current_tag or ""
-        if not country_tag:
-            country_tag = tmdb_lookup(title)
-        if not country_tag:
-            country_tag = country_to_tag(omdb_lookup(title))
-        if not country_tag:
-            country_tag = detect_country(raw_synopsis)
-        is_series = len(videos) > 1
-        type_tag = "#series" if is_series else "#movie"
         db_chat = FILTER_CHANNEL
-
-        tags = " ".join([t for t in (country_tag, type_tag) if t])
-
-        total_ops = (1 if poster else 0) + (1 if synopsis else 0) + len(videos)
         done = 0
+        errors = []
+        first_num = None
+        last_num = None
+        last_title = ""
 
-        async def update_progress():
-            await _status(f"⏳ သိမ်းနေပါပြီ... **{done}/{total_ops}** 🎬 {title}")
+        for i, entry in enumerate(entries, 1):
+            try:
+                poster = entry.get("poster")
+                videos = entry.get("videos") or []
+                texts = entry.get("texts") or []
 
-        header = f"🏷️ #{num} {tags}".strip()
-        poster_msg_id = None
-        if poster:
-            pm = await send_media(app, db_chat, poster, header)
-            poster_msg_id = pm.id
-            done += 1
-            await update_progress()
-            await pace()
-        elif not videos:
-            await app.send_message(db_chat, header)
-            done += 1
-            await update_progress()
-            await pace()
+                raw_synopsis = ""
+                if videos and (videos[0].caption or "").strip():
+                    raw_synopsis = videos[0].caption
+                elif poster and (poster.caption or "").strip():
+                    raw_synopsis = poster.caption
+                elif texts:
+                    raw_synopsis = "\n".join(texts)
 
-        synopsis_msg_id = None
-        if synopsis:
-            sm = await app.send_message(
-                db_chat,
-                f"{header}\n\n{synopsis}\n\n{tags}",
-            )
-            synopsis_msg_id = sm.id
-            done += 1
-            await update_progress()
-            await pace()
+                synopsis = clean_text(raw_synopsis)
+                title = extract_title(synopsis) or extract_title(raw_synopsis) or "Unknown"
+                num = store.next_num()
+                if first_num is None:
+                    first_num = num
+                last_num = num
+                last_title = title
 
-        video_msg_ids = []
-        for v in videos:
-            vm = await send_media(app, db_chat, v, header)
-            video_msg_ids.append(vm.id)
-            done += 1
-            if done % 3 == 0 or done == total_ops:
-                await update_progress()
-            await pace()
+                country_tag = current_tag or ""
+                if not country_tag:
+                    country_tag = tmdb_lookup(title)
+                if not country_tag:
+                    country_tag = country_to_tag(omdb_lookup(title))
+                if not country_tag:
+                    country_tag = detect_country(raw_synopsis)
+                is_series = len(videos) > 1
+                type_tag = "#series" if is_series else "#movie"
+                tags = " ".join([t for t in (country_tag, type_tag) if t])
+                header = f"🏷️ #{num} {tags}".strip()
 
-        rec = {
-            "num": num,
-            "title": title,
-            "tag": country_tag,
-            "type": "series" if is_series else "movie",
-            "chat": str(db_chat),
-            "poster_msg": poster_msg_id,
-            "synopsis_msg": synopsis_msg_id,
-            "videos": video_msg_ids,
-            "ts": time.time(),
-        }
-        store.add_movie(rec)
+                await _status(f"⏳ သိမ်းနေပါပြီ... **{i}/{total_entries}** 🎬 {title}")
+
+                poster_msg_id = None
+                if poster:
+                    pm = await send_media(app, db_chat, poster, header)
+                    poster_msg_id = pm.id
+                    await pace()
+                elif not videos:
+                    await app.send_message(db_chat, header)
+                    await pace()
+
+                synopsis_msg_id = None
+                if synopsis:
+                    sm = await app.send_message(
+                        db_chat,
+                        f"{header}\n\n{synopsis}\n\n{tags}",
+                    )
+                    synopsis_msg_id = sm.id
+                    await pace()
+
+                video_msg_ids = []
+                for v in videos:
+                    vm = await send_media(app, db_chat, v, header)
+                    video_msg_ids.append(vm.id)
+                    await pace()
+
+                rec = {
+                    "num": num,
+                    "title": title,
+                    "tag": country_tag,
+                    "type": "series" if is_series else "movie",
+                    "chat": str(db_chat),
+                    "poster_msg": poster_msg_id,
+                    "synopsis_msg": synopsis_msg_id,
+                    "videos": video_msg_ids,
+                    "ts": time.time(),
+                }
+                store.add_movie(rec)
+                done += 1
+                await _status(f"⏳ **{i}/{total_entries}** ✅ #{num} 🎬 {title}")
+            except Exception as e:
+                errors.append(str(e))
+                logger.exception(f"save entry {i} failed")
+
         pending = []
         if uid and uid in buffer_status:
             try:
@@ -838,12 +872,15 @@ async def do_save(rep):
             except Exception:
                 pass
             buffer_status.pop(uid, None)
-        await _status(
-            f"✅ **#{num}**  သိမ်းပြီးပါပြီ!\n"
-            f"🎬 {title}\n"
-            f"{tags}\n"
-            f"📊 စုစုပေါင်း: {store.count()}"
-        )
+
+        msg = f"✅ **{done} ခု** သိမ်းပြီးပါပြီ!"
+        if first_num is not None:
+            msg += f"\n🔢 #{first_num} ... #{last_num}"
+            msg += f"\n🎬 {last_title}"
+        msg += f"\n📊 စုစုပေါင်း: {store.count()}"
+        if errors:
+            msg += f"\n\n⚠️ အမှားများ: {len(errors)} ခု ({errors[0][:100]})"
+        await _status(msg)
     except Exception as e:
         logger.exception("save failed")
         await _status(f"❌ သိမ်းရာမှာ အမှားဖြစ်သွားပါတယ်: {e}")
