@@ -43,7 +43,7 @@ OMDB_API_KEY = os.environ.get("OMDB_API_KEY", "").strip()
 TMDB_API_KEY = os.environ.get("TMDB_API_KEY", "").strip()
 DATA_FILE = os.environ.get("DATA_FILE", "filters.json")
 DB_PEER_HASH = os.environ.get("DB_PEER_HASH", "").strip()
-BOT_VERSION = "v10"
+BOT_VERSION = "v11"
 
 URL_PATTERN = re.compile(r"(?:https?://|www\.|t\.me/)\S+", re.IGNORECASE)
 MYANMAR_PATTERN = re.compile(r"[\u1000-\u109F]")
@@ -917,14 +917,9 @@ async def dm_router(_, message: Message):
         return
 
     attr, _ = msg_media_file(message)
-    if not attr and not text:
-        return
-    pending.append({"msg": message, "chat": str(message.chat.id), "msg_id": message.id})
     uid = message.from_user.id if message.from_user else None
-    if not uid:
-        return
     fchat = getattr(message, "forward_from_chat", None)
-    if fchat is not None:
+    if fchat is not None and uid:
         fid = fchat.id
         p_hash = None
         try:
@@ -938,6 +933,26 @@ async def dm_router(_, message: Message):
             p_hash,
         )
         logger.info(f"forward source: {fid} {getattr(fchat, 'title', '')} hash={p_hash}")
+
+    if not attr and not text:
+        if fchat is not None and uid:
+            try:
+                fid, ftitle, ph = last_fwd[uid]
+                if ph:
+                    msg_txt = (
+                        f"🔗 Forward ရင်းမြစ်: `{fid}` ({ftitle})\n"
+                        f"🔑 DB_PEER_HASH: `{ph}`\n\n"
+                        "ဒီနံပါတ်ကို Render env **DB_PEER_HASH** ထဲထည့်ပြီး save လုပ်ပါ — နောက်ကစ /save အမြဲအလုပ်လုပ်မယ်"
+                    )
+                else:
+                    msg_txt = f"🔗 Forward ရင်းမြစ်: `{fid}` ({ftitle})\n(hash မရသေးဘူး)"
+                await message.reply_text(msg_txt)
+            except Exception as e:
+                logger.error(f"fwd info reply: {e}")
+        return
+    pending.append({"msg": message, "chat": str(message.chat.id), "msg_id": message.id})
+    if not uid:
+        return
     try:
         old = buffer_status.get(uid)
         if old is None:
