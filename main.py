@@ -45,7 +45,7 @@ DB_PEER_HASH = os.environ.get("DB_PEER_HASH", "").strip()
 DB_PEER_HASH_FILE = os.path.join(
     tempfile.gettempdir(), "db_peer_hash.txt"
 )
-BOT_VERSION = "v24"
+BOT_VERSION = "v25"
 
 URL_PATTERN = re.compile(r"(?:https?://|www\.|t\.me/)\S+", re.IGNORECASE)
 MYANMAR_PATTERN = re.compile(r"[\u1000-\u109F]")
@@ -496,38 +496,60 @@ def tmdb_lookup(title):
         with _ur.urlopen(req, timeout=6) as r:
             data = _json.load(r)
         results = data.get("results") or []
+
+        def pick_tag(codes):
+            codes = [str(c).upper() for c in (codes or [])]
+            found = [ISO_COUNTRY_TO_TAG[c] for c in codes if c in ISO_COUNTRY_TO_TAG]
+            for t in found:
+                if t != "#hollywood":
+                    return t
+            return found[0] if found else ""
+
         tag = ""
-        tmdb_id = None
+        matched = None
         if results:
-            res = results[0]
-            origin = res.get("origin_country") or []
-            for code in origin:
-                code = str(code).upper()
-                if code in ISO_COUNTRY_TO_TAG:
-                    tag = ISO_COUNTRY_TO_TAG[code]
-                    break
-            if not tag and res.get("id"):
-                tmdb_id = res["id"]
-
-        if not tag and tmdb_id:
-            if bearer:
-                detail_url = f"https://api.themoviedb.org/3/movie/{tmdb_id}"
-                req2 = _ur.Request(detail_url, headers=headers)
-            else:
-                detail_url = f"https://api.themoviedb.org/3/movie/{tmdb_id}?api_key={TMDB_API_KEY}"
-                req2 = _ur.Request(detail_url)
-            with _ur.urlopen(req2, timeout=6) as r2:
-                detail = _json.load(r2)
-            for pc in detail.get("production_countries") or []:
-                t = country_to_tag(pc.get("name") or "")
-                if t:
-                    tag = t
-                    break
-
-        if not tag and results:
-            lang = (results[0].get("original_language") or "").lower()
-            tag = LANG_TO_TAG.get(lang, "")
-        logger.info(f"tmdb tag for {title!r}: {tag or '(none)'}")
+            qv = set(re.findall(r"[a-z0-9]+", title.lower()))
+            best = results[0]
+            best_score = 0
+            for res in results[:10]:
+                rv = set(re.findall(r"[a-z0-9]+", (res.get("title") or "").lower()))
+                score = len(qv & rv)
+                if score > best_score:
+                    best_score = score
+                    best = res
+            matched = best
+            tag = pick_tag(matched.get("origin_country") or [])
+            if not tag and matched.get("id"):
+                if bearer:
+                    detail_url = f"https://api.themoviedb.org/3/movie/{matched['id']}"
+                    req2 = _ur.Request(detail_url, headers=headers)
+                else:
+                    detail_url = f"https://api.themoviedb.org/3/movie/{matched['id']}?api_key={TMDB_API_KEY}"
+                    req2 = _ur.Request(detail_url)
+                with _ur.urlopen(req2, timeout=6) as r2:
+                    detail = _json.load(r2)
+                pcs = []
+                for pc in detail.get("production_countries") or []:
+                    t2 = country_to_tag(pc.get("name") or "")
+                    if t2:
+                        pcs.append(t2)
+                for t2 in pcs:
+                    if t2 != "#hollywood":
+                        tag = t2
+                        break
+                if not tag and pcs:
+                    tag = pcs[0]
+            if not tag:
+                lang = (matched.get("original_language") or "").lower()
+                tag = LANG_TO_TAG.get(lang, "")
+        matched_info = ""
+        if matched:
+            y = (matched.get("release_date") or "")[:4]
+            matched_info = f"{matched.get('title')} {('(' + y + ')') if y else ''}"
+        logger.info(
+            f"tmdb tag for {title!r}: matched={matched_info!r} "
+            f"origin={matched.get('origin_country') if matched else None} -> {tag or '(none)'}"
+        )
         LOOKUP_CACHE[title] = tag
         return tag
     except Exception as e:
