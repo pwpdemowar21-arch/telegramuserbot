@@ -545,11 +545,19 @@ async def resolve_channel(client):
     try:
         chat = await client.get_chat(s)
     except Exception as e:
+        hint = ""
+        if "Peer id invalid" in str(e) or "peer id" in str(e).lower():
+            hint = (
+                "\n💡 Bot က channel ထဲက update တစ်ခု မမြင်ရသေးလို့ပါ။\n"
+                "ဒီအဆင့်တွေ လုပ်ပါ:\n"
+                "1) DB channel ထဲ **message တစ်ခုခု ပို့ပါ** (ဥပမာ movie post forward)\n"
+                "2) 5 စက္ကန့် စောင့်ပြီး `/save` ထပ်ရိုက်ပါ (redeploy မလိုဘူး)\n"
+                "3) မရသေးရင် `@getmyid_bot` ဆီ channel post ကို forward ပို့ပြီး ထွက်လာတဲ့ **-100... ID** အတိအကျကို env ထဲ ထည့်ပါ"
+            )
         raise ValueError(
-            f"DB channel ကို မရပါဘူး — FILTER_CHANNEL (`{ref}`) ကို နှစ်ချက်စစ်ပါ:\n"
-            f"1) Bot ကို အဲ့ channel မှာ **Admin** ထည့်ထားလား\n"
-            f"2) ID မှန်လား (@getmyid_bot နဲ့ ထပ်စစ်ပါ)\n"
-            f"({e})"
+            f"DB channel ကို မရပါဘူး — FILTER_CHANNEL (`{ref}`) ကို စစ်ပါ:"
+            f" bot admin ဖြစ်ဖို့လို / ID မှန်ဖို့လို{hint}"
+            f"\n({e})"
         ) from e
     _resolved_channel = chat.id
     return chat.id
