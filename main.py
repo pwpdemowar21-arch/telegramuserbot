@@ -45,11 +45,16 @@ DB_PEER_HASH = os.environ.get("DB_PEER_HASH", "").strip()
 DB_PEER_HASH_FILE = os.path.join(
     tempfile.gettempdir(), "db_peer_hash.txt"
 )
-BOT_VERSION = "v23"
+BOT_VERSION = "v24"
 
 URL_PATTERN = re.compile(r"(?:https?://|www\.|t\.me/)\S+", re.IGNORECASE)
 MYANMAR_PATTERN = re.compile(r"[\u1000-\u109F]")
 NUM_TOKEN_PATTERN = re.compile(r"(?<![\w])[0-9]+(?:[.,/\-]?[0-9]+)*(?![\w])", re.UNICODE)
+LEAD_NUM_PATTERN = re.compile(r"^#?\s*[0-9]+(?:[.,:\-]\s*|\s+)(?=\S)")
+AUTO_DELETE_PATTERN = re.compile(
+    r"Auto\s?Delete|Save\s?Message|Forward|forward|AutoDelete|မိနစ်|Auto ?delete",
+    re.IGNORECASE | re.UNICODE,
+)
 EMOJI_PATTERN = re.compile(
     "["
     "\U0001F000-\U0001FFFF"
@@ -220,13 +225,15 @@ def clean_save_caption(text):
     text = EMOJI_PATTERN.sub("", text)
     lines = []
     for line in text.splitlines():
-        line = NUM_TOKEN_PATTERN.sub(" ", line)
+        if AUTO_DELETE_PATTERN.search(line):
+            continue
         line = re.sub(r"[ \t]+", " ", line).strip(" .-,")
         if not line:
             continue
         lines.append(line)
     cleaned = "\n".join(lines)
-    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    cleaned = LEAD_NUM_PATTERN.sub("", cleaned)
+    cleaned = re.sub(r"\n{2,}", "\n", cleaned)
     return cleaned.strip()
 
 
@@ -1135,7 +1142,7 @@ async def do_save(rep):
                 title_src = "\n".join(
                     l for l in raw_synopsis.splitlines() if not MYANMAR_PATTERN.search(l)
                 )
-                title = extract_title(title_src) or "Unknown"
+                title = extract_title(LEAD_NUM_PATTERN.sub("", title_src)) or "Unknown"
                 await _status(f"⏳ သိမ်းနေပါပြီ... **{i}/{total_entries}** 🎬 {title}")
                 num = store.next_num()
                 if first_num is None:
