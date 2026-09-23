@@ -1167,28 +1167,34 @@ async def do_save(rep):
                 )
                 title = extract_title(LEAD_NUM_PATTERN.sub("", title_src)) or "Unknown"
                 await _status(f"⏳ သိမ်းနေပါပြီ... **{i}/{total_entries}** 🎬 {title}")
-                num = store.next_num()
-                if first_num is None:
-                    first_num = num
-                last_num = num
+                post_entry = poster is not None or not videos
+                num = store.next_num() if post_entry else None
+                if num is not None:
+                    if first_num is None:
+                        first_num = num
+                    last_num = num
                 last_title = title
 
-                country_tag = tmdb_lookup(title)
-                if not country_tag:
-                    country_tag = country_to_tag(omdb_lookup(title))
-                if not country_tag:
-                    country_tag = detect_country(raw_synopsis)
+                if num is not None:
+                    country_tag = tmdb_lookup(title)
+                    if not country_tag:
+                        country_tag = country_to_tag(omdb_lookup(title))
+                    if not country_tag:
+                        country_tag = detect_country(raw_synopsis)
 
-                slines = synopsis.splitlines()
-                first = slines[0].strip() if slines else ""
-                rest = "\n".join(slines[1:]).strip() if len(slines) > 1 else ""
-                head = f"{num} - {first}" if first else str(num)
-                cap_parts = [head]
-                if country_tag:
-                    cap_parts.append(country_tag)
-                if rest:
-                    cap_parts.append(rest)
-                post_caption = "\n".join(cap_parts)
+                    slines = synopsis.splitlines()
+                    first = slines[0].strip() if slines else ""
+                    rest = "\n".join(slines[1:]).strip() if len(slines) > 1 else ""
+                    head = f"{num} - {first}" if first else str(num)
+                    cap_parts = [head]
+                    if country_tag:
+                        cap_parts.append(country_tag)
+                    if rest:
+                        cap_parts.append(rest)
+                    post_caption = "\n".join(cap_parts)
+                else:
+                    country_tag = ""
+                    post_caption = synopsis
 
                 poster_msg_id = None
                 if poster:
@@ -1206,20 +1212,22 @@ async def do_save(rep):
                     video_msg_ids.append(vm.id)
                     await pace()
 
-                rec = {
-                    "num": num,
-                    "title": title,
-                    "tag": country_tag,
-                    "type": "series" if len(videos) > 1 else "movie",
-                    "chat": str(db_chat),
-                    "poster_msg": poster_msg_id,
-                    "synopsis_msg": None,
-                    "videos": video_msg_ids,
-                    "ts": time.time(),
-                }
-                store.add_movie(rec)
+                if num is not None:
+                    rec = {
+                        "num": num,
+                        "title": title,
+                        "tag": country_tag,
+                        "type": "series" if len(videos) > 1 else "movie",
+                        "chat": str(db_chat),
+                        "poster_msg": poster_msg_id,
+                        "synopsis_msg": None,
+                        "videos": video_msg_ids,
+                        "ts": time.time(),
+                    }
+                    store.add_movie(rec)
                 done += 1
-                await _status(f"⏳ **{i}/{total_entries}** ✅ {num} 🎬 {title}")
+                num_str = f" {num}" if num is not None else ""
+                await _status(f"⏳ **{i}/{total_entries}** ✅{num_str} 🎬 {title}")
             except Exception as e:
                 errors.append(str(e))
                 logger.exception(f"save entry {i} failed")
@@ -1235,7 +1243,7 @@ async def do_save(rep):
 
         msg = f"✅ **{done} ခု** သိမ်းပြီးပါပြီ!"
         if first_num is not None:
-            msg += f"\n🔢 #{first_num} ... #{last_num}"
+            msg += f"\n🔢 {first_num} ... {last_num}"
             msg += f"\n🎬 {last_title}"
         msg += f"\n📊 စုစုပေါင်း: {store.count()}"
         if errors:
