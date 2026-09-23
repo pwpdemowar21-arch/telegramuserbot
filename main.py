@@ -39,10 +39,11 @@ OMDB_API_KEY = os.environ.get("OMDB_API_KEY", "").strip()
 TMDB_API_KEY = os.environ.get("TMDB_API_KEY", "").strip()
 DATA_FILE = os.environ.get("DATA_FILE", "filters.json")
 DB_PEER_HASH = os.environ.get("DB_PEER_HASH", "").strip()
-BOT_VERSION = "v15"
+BOT_VERSION = "v16"
 
 URL_PATTERN = re.compile(r"(?:https?://|www\.|t\.me/)\S+", re.IGNORECASE)
 MYANMAR_PATTERN = re.compile(r"[\u1000-\u109F]")
+NUM_TOKEN_PATTERN = re.compile(r"(?<![\w])[0-9]+(?:[.,/\-]?[0-9]+)*(?![\w])", re.UNICODE)
 EMOJI_PATTERN = re.compile(
     "["
     "\U0001F000-\U0001FFFF"
@@ -203,6 +204,22 @@ def clean_text(text):
         lines.append(line)
     cleaned = "\n".join(lines)
     cleaned = re.sub(r"[ \t]+", " ", cleaned)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    return cleaned.strip()
+
+
+def clean_save_caption(text):
+    if not text:
+        return ""
+    text = EMOJI_PATTERN.sub("", text)
+    lines = []
+    for line in text.splitlines():
+        line = NUM_TOKEN_PATTERN.sub(" ", line)
+        line = re.sub(r"[ \t]+", " ", line).strip(" .-,")
+        if not line:
+            continue
+        lines.append(line)
+    cleaned = "\n".join(lines)
     cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
     return cleaned.strip()
 
@@ -644,7 +661,7 @@ HELP_TEXT = (
     "• သူများချန်နယ်က movie post ကို forward လုပ်ပြီး ဒီ bot ဆီ ပို့ပါ\n"
     "• Poster(ပုံ) နှင့် movie(video) နှင့် ဇာတ်ညွှန်းတွေ အကုန်ပို့ပါ\n"
     "• 🏷️ Country tag သတ်မှတ်ရန်: `/tag korean` (မသတ်မှတ်ရင် အလိုအလျောက် TMDb/OMDb ကရှာမယ်)\n"
-    "• ပြီးရင် **/save** ရိုက်ပါ - နံပါတ်စဉ်နဲ့ DB channel ထဲ သိမ်းပေးမယ်\n"
+    "• ပြီးရင် **/save** ရိုက်ပါ - caption မှာ **#country tag** + ဇာတ်ညွှန်းစာတွေ နဲ့ DB channel ထဲ သိမ်းပေးမယ်\n"
     "• /admin - Admin Menu (ခလုတ်တွေနဲ့ အလုပ်လုပ်လို့ရတယ်)\n"
     "• /clear - စာရင်းရှင်းပြီး အသစ်စတင်မယ်\n\n"
     "📊 /stats - သိမ်းထားတဲ့ movie အရေအတွက်\n"
@@ -1018,16 +1035,20 @@ async def do_save(rep):
                 videos = entry.get("videos") or []
                 texts = entry.get("texts") or []
 
-                raw_synopsis = ""
+                raw_parts = []
+                if poster and (poster.caption or "").strip():
+                    raw_parts.append(poster.caption)
                 if videos and (videos[0].caption or "").strip():
-                    raw_synopsis = videos[0].caption
-                elif poster and (poster.caption or "").strip():
-                    raw_synopsis = poster.caption
-                elif texts:
-                    raw_synopsis = "\n".join(texts)
+                    raw_parts.append(videos[0].caption)
+                if texts:
+                    raw_parts.append("\n".join(texts))
+                raw_synopsis = "\n\n".join(raw_parts)
 
-                synopsis = clean_text(raw_synopsis)
-                title = extract_title(synopsis) or extract_title(raw_synopsis) or "Unknown"
+                synopsis = clean_save_caption(raw_synopsis)
+                title_src = "\n".join(
+                    l for l in raw_synopsis.splitlines() if not MYANMAR_PATTERN.search(l)
+                )
+                title = extract_title(title_src) or "Unknown"
                 await _status(f"⏳ သိမ်းနေပါပြီ... **{i}/{total_entries}** 🎬 {title}")
                 num = store.next_num()
                 if first_num is None:
@@ -1042,41 +1063,30 @@ async def do_save(rep):
                     country_tag = country_to_tag(omdb_lookup(title))
                 if not country_tag:
                     country_tag = detect_country(raw_synopsis)
-                is_series = len(videos) > 1
-                type_tag = "#series" if is_series else "#movie"
-                tags = " ".join([t for t in (country_tag, type_tag) if t])
-                header = f"🏷️ #{num} {tags}".strip()
-                from_caption = bool(
-                    (videos and (videos[0].caption or "").strip())
-                    or (poster and (poster.caption or "").strip())
-                )
-                merge_cap = from_caption and bool(synopsis)
+                tags = country_tag or ""
 
-                def build_cap():
-                    return f"{header}\n\n{synopsis}\n\n{tags}" if merge_cap else header
+                def cap_text(include_synopsis=True):
+                    parts = []
+                    if tags:
+                        parts.append(tags)
+                    if include_synopsis and synopsis:
+                        parts.append(synopsis)
+                    return "\n\n".join(parts)
 
                 poster_msg_id = None
                 if poster:
-                    pm = await send_media(app, db_chat, poster, build_cap())
+                    pm = await send_media(app, db_chat, poster, cap_text(True))
                     poster_msg_id = pm.id
                     await pace()
                 elif not videos:
-                    await app.send_message(db_chat, build_cap())
-                    await pace()
-
-                synopsis_msg_id = None
-                if synopsis and not from_caption:
-                    sm = await app.send_message(
-                        db_chat,
-                        f"{header}\n\n{synopsis}\n\n{tags}",
-                    )
-                    synopsis_msg_id = sm.id
+                    await app.send_message(db_chat, cap_text(True) or "(no caption)")
                     await pace()
 
                 video_msg_ids = []
                 for idx, v in enumerate(videos):
-                    cap = build_cap() if (idx == 0 and not poster and merge_cap) else header
-                    vm = await send_media(app, db_chat, v, cap)
+                    include = idx == 0 and not poster
+                    cap = cap_text(include)
+                    vm = await send_media(app, db_chat, v, cap or None)
                     video_msg_ids.append(vm.id)
                     await pace()
 
@@ -1084,10 +1094,10 @@ async def do_save(rep):
                     "num": num,
                     "title": title,
                     "tag": country_tag,
-                    "type": "series" if is_series else "movie",
+                    "type": "series" if len(videos) > 1 else "movie",
                     "chat": str(db_chat),
                     "poster_msg": poster_msg_id,
-                    "synopsis_msg": synopsis_msg_id,
+                    "synopsis_msg": None,
                     "videos": video_msg_ids,
                     "ts": time.time(),
                 }
@@ -1150,7 +1160,7 @@ async def admin_menu_cb(client: Client, cb: CallbackQuery):
             "1. Poster ပုံ/စာသား/video တွေကို ဒီ bot ဆီ forward ပို့ပါ\n"
             "2. 📥 အခြေအနေမှာ လက်ခံရရှိကြောင်း ပြမယ်\n"
             "3. အကုန်ပို့ပြီးရင် **💾 Save** နှိပ်ပါ\n"
-            "4. DB channel မှာ နံပါတ်စဉ်နဲ့ သိမ်းပြီး ✅ ပြန်ပြမယ်\n\n"
+            "4. DB channel မှာ **#country tag + caption** နဲ့ သိမ်းပြီး ✅ ပြန်ပြမယ်\n\n"
             "🏷️ Tag: #korean စသည်ဖြင့် ကိုယ်တိုင်သတ်မှတ်ချင်ရင် /tag korean ရိုက်ပါ",
             reply_markup=ADMIN_MENU,
         )
