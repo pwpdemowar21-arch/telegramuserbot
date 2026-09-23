@@ -43,7 +43,7 @@ DB_PEER_HASH = os.environ.get("DB_PEER_HASH", "").strip()
 DB_PEER_HASH_FILE = os.path.join(
     tempfile.gettempdir(), "db_peer_hash.txt"
 )
-BOT_VERSION = "v19"
+BOT_VERSION = "v20"
 
 URL_PATTERN = re.compile(r"(?:https?://|www\.|t\.me/)\S+", re.IGNORECASE)
 MYANMAR_PATTERN = re.compile(r"[\u1000-\u109F]")
@@ -708,7 +708,10 @@ async def dm_debug(rep):
         try:
             p = await app.storage.get_peer_by_id(int(FILTER_CHANNEL))
             hash_line = f"• DB peer hash (cached): `{p[1]}`"
-        except Exception:
+        except Exception as pe:
+            logger.warning(
+                f"debug: get_peer_by_id({FILTER_CHANNEL}) -> {type(pe).__name__}: {pe}"
+            )
             hash_line = "• DB peer hash: (not cached)"
     else:
         hash_line = "• DB peer hash: (not cached)"
@@ -1365,6 +1368,11 @@ async def bootstrap():
             logger.info(f"DB channel ready: {_r}")
         else:
             await warmup_db_channel(app)
+        try:
+            _p = await app.storage.get_peer_by_id(int(FILTER_CHANNEL))
+            logger.info(f"post-setup storage peer for {FILTER_CHANNEL}: {_p}")
+        except Exception as _pe:
+            logger.warning(f"post-setup storage peer check: {type(_pe).__name__}: {_pe}")
     except Exception as e:
         logger.error(f"peer setup: {e}")
     await idle()
