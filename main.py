@@ -43,7 +43,7 @@ DB_PEER_HASH = os.environ.get("DB_PEER_HASH", "").strip()
 DB_PEER_HASH_FILE = os.path.join(
     tempfile.gettempdir(), "db_peer_hash.txt"
 )
-BOT_VERSION = "v18"
+BOT_VERSION = "v19"
 
 URL_PATTERN = re.compile(r"(?:https?://|www\.|t\.me/)\S+", re.IGNORECASE)
 MYANMAR_PATTERN = re.compile(r"[\u1000-\u109F]")
@@ -704,13 +704,16 @@ async def dm_stats(rep):
 
 
 async def dm_debug(rep):
-    try:
-        chan_id = await resolve_channel(app)
+    if FILTER_CHANNEL and str(FILTER_CHANNEL).lstrip("-").isdigit():
         try:
-            p = await app.storage.get_peer_by_id(chan_id)
-            hash_line = f"• DB peer hash: `{p[1]}` (env `DB_PEER_HASH`)"
+            p = await app.storage.get_peer_by_id(int(FILTER_CHANNEL))
+            hash_line = f"• DB peer hash (cached): `{p[1]}`"
         except Exception:
             hash_line = "• DB peer hash: (not cached)"
+    else:
+        hash_line = "• DB peer hash: (not cached)"
+    try:
+        chan_id = await resolve_channel(app)
         try:
             ch = await app.get_chat(chan_id)
             title = getattr(ch, "title", "") or "no-title"
@@ -719,12 +722,15 @@ async def dm_debug(rep):
             chan_line = f"• DB channel: `{chan_id}` ✅"
     except Exception as e:
         chan_line = f"• DB channel: ⚠️ {str(e)[:140]}"
-        hash_line = "• DB peer hash: (not cached)"
     if "(not cached)" in hash_line:
         hash_line += (
-            "\n💡 **hash ရဖို့:** DB channel (MyDatabasechannel) ထဲမှာ "
-            "post တစ်ခုခု ပို့/forward လုပ်ပါ (bot admin ဖြစ်နေရမယ်) → "
-            "Logs မှာ `DB channel post seen ... hash=...` ပေါ်ရင် ဒီနေရာမှာ နံပါတ်တွေ့မယ်"
+            "\n💡 **hash ရဖို့ (မဖြစ်မနေ):**\n"
+            "1) Bot ကို MyDatabasechannel ထဲ **Admin** ထည့်ပါ\n"
+            "   (Manage Channel → Administrators → Add Admin → bot ရွေး)\n"
+            "2) **Channel ထဲ** message တစ်ခုခု Post ထည့်ပါ\n"
+            "   (⚠️ bot ဆီ forward ပို့တာ မဟုတ်ဘူး)\n"
+            "3) 5 စက္ကန့်စောင့်ပြီး `/save` ရိုက်ပါ\n\n"
+            "Peer cached ဖြစ်သွားရင် ဒီနေရာမှာ နံပါတ်ပေါ်မယ်"
         )
     chat_lines = ["(bots က chats စာရင်း မရနိုင်ဘူး — channel ID ရဖို့ channel post တစ်ခုကို bot ဆီ forward ပို့ပါ)"]
     chats_txt = "\n".join(chat_lines)
@@ -896,10 +902,10 @@ async def dm_router(_, message: Message):
             if not arg:
                 await message.reply_text(
                     "📌 **/hash <number>**\n\n"
-                    "DB channel ရဲ့ access hash ကို ထည့်ဖို့:\n"
-                    "1) MyDatabasechannel ရဲ့ post တစ်ခုကို `@RawDataBot` (သို့) `@getmyid_bot` ဆီ forward ပို့ပါ\n"
-                    "2) Reply ထဲက **access_hash** (ဥပမာ 1234567890123456789) ကို ယူပါ\n"
-                    "3) ဒီ bot ဆီ `/hash 1234567890123456789` လို့ ပို့ပါ\n\n"
+                    "DB channel access_hash ထည့်ဖို့။ (ပုံမှန်ဆို မလိုဘူး — channel ထဲ post "
+                    "ဝင်ရင် bot က အလိုအလျောက်ရတယ်)\n"
+                    "အသုံးပြုရန်: access_hash ရနေပြီးသားဆိုရင် "
+                    "`/hash 1234567890123456789` လို့ ပို့ပါ\n"
                     "ပြီးရင် `/save` အလုပ်လုပ်မယ် (env/redeploy မလိုဘူး)"
                 )
                 return
