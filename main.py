@@ -41,7 +41,8 @@ MONGODB_URI = os.environ.get("MONGODB_URI", "").strip()
 OMDB_API_KEY = os.environ.get("OMDB_API_KEY", "").strip()
 TMDB_API_KEY = os.environ.get("TMDB_API_KEY", "").strip()
 DATA_FILE = os.environ.get("DATA_FILE", "filters.json")
-BOT_VERSION = "v7"
+DB_PEER_HASH = os.environ.get("DB_PEER_HASH", "").strip()
+BOT_VERSION = "v8"
 
 URL_PATTERN = re.compile(r"(?:https?://|www\.|t\.me/)\S+", re.IGNORECASE)
 MYANMAR_PATTERN = re.compile(r"[\u1000-\u109F]")
@@ -657,13 +658,19 @@ async def dm_debug(rep):
     try:
         chan_id = await resolve_channel(app)
         try:
+            p = await app.storage.get_peer_by_id(chan_id)
+            hash_line = f"• DB peer hash: `{p[1]}` (env `DB_PEER_HASH`)"
+        except Exception:
+            hash_line = "• DB peer hash: (not cached)"
+        try:
             ch = await app.get_chat(chan_id)
             title = getattr(ch, "title", "") or "no-title"
             chan_line = f"• DB channel: `{chan_id}` ({title}) ✅"
         except Exception:
             chan_line = f"• DB channel: `{chan_id}` ✅"
     except Exception as e:
-        chan_line = f"• DB channel: ⚠️ {str(e)[:160]}"
+        chan_line = f"• DB channel: ⚠️ {str(e)[:140]}"
+        hash_line = ""
     chat_lines = ["(bots က chats စာရင်း မရနိုင်ဘူး — channel ID ရဖို့ channel post တစ်ခုကို bot ဆီ forward ပို့ပါ)"]
     chats_txt = "\n".join(chat_lines)
     lines = [
@@ -675,6 +682,7 @@ async def dm_debug(rep):
         f"• ALLOWED_USERS: `{ALLOWED_USERS}`",
         f"• FILTER_CHANNEL: `{FILTER_CHANNEL or 'MISSING'}`",
         chan_line,
+        hash_line,
         f"• GROUPS: `{GROUPS}`",
         f"• MongoDB: `{'ON' if store.mongo else 'JSON (filters.json)'}`",
         f"• TMDB: `{'set' if TMDB_API_KEY else 'no'}` / OMDB: `{'set' if OMDB_API_KEY else 'no'}`",
@@ -777,7 +785,6 @@ if FILTER_CHANNEL:
 buffer_status = {}
 _status_tasks = {}
 last_fwd = {}
-_fwd_markers = set()
 
 
 def buffer_status_text(pending, uid=None):
@@ -785,8 +792,11 @@ def buffer_status_text(pending, uid=None):
     list_text, summary = pending_receipt(pending)
     fwd_note = ""
     if uid and uid in last_fwd:
-        fid, ftitle = last_fwd[uid]
-        fwd_note = f"🔗 Forward ရင်းမြစ်: `{fid}` ({ftitle})\n\n"
+        fid, ftitle, ph = last_fwd[uid]
+        fwd_note = f"🔗 Forward ရင်းမြစ်: `{fid}` ({ftitle})\n"
+        if ph:
+            fwd_note += f"🔑 DB_PEER_HASH: `{ph}`\n"
+        fwd_note += "\n"
     return (
         f"📥 ဖိုင်များ လက်ခံပြီးပါပြီ — **{total} ခု**\n\n"
         f"{fwd_note}"
@@ -915,18 +925,18 @@ async def dm_router(_, message: Message):
     fchat = getattr(message, "forward_from_chat", None)
     if fchat is not None:
         fid = fchat.id
-        if fid <= -1000000000000 and fid not in _fwd_markers:
-            try:
-                await message.forward("me")
-                _fwd_markers.add(fid)
-                logger.info(f"warmup marker saved for {fid}")
-            except Exception as e:
-                logger.error(f"warmup marker: {e}")
+        p_hash = None
+        try:
+            p = await app.storage.get_peer_by_id(fid)
+            p_hash = p[1]
+        except Exception:
+            p_hash = None
         last_fwd[uid] = (
             fid,
             (getattr(fchat, "title", "") or "")[:30],
+            p_hash,
         )
-        logger.info(f"forward source: {fid} {getattr(fchat, 'title', '')}")
+        logger.info(f"forward source: {fid} {getattr(fchat, 'title', '')} hash={p_hash}")
     try:
         old = buffer_status.get(uid)
         if old is None:
@@ -1336,34 +1346,47 @@ def run_web():
         logger.error(f"web server: {e}")
 
 
+async def restore_db_peer(client):
+    if not FILTER_CHANNEL or not DB_PEER_HASH:
+        return False
+    s = str(FILTER_CHANNEL).strip()
+    if not s.lstrip("-").isdigit():
+        return False
+    try:
+        await client.storage.update_peers(
+            [(int(s), int(DB_PEER_HASH), "channel", "", "")]
+        )
+        logger.info("DB channel peer restored from DB_PEER_HASH env")
+        return True
+    except Exception as e:
+        logger.error(f"restore peer: {e}")
+        return False
+
+
 async def warmup_db_channel(client):
     try:
-        s = str(FILTER_CHANNEL or "").strip()
-        target = int(s) if s.lstrip("-").isdigit() else None
-        if target is None:
-            logger.info("DB channel is a username - no warmup needed")
-            return True
-        async for m in client.get_chat_history("me", limit=60):
-            fc = getattr(m, "forward_from_chat", None)
-            if fc is not None and fc.id == target:
-                logger.info(f"DB channel warmup cached: {fc.id} ({getattr(fc, 'title', '')})")
-                return True
+        cid = await resolve_channel(client)
+        logger.info(f"DB channel reachable: {cid}")
+        return True
     except Exception as e:
-        logger.error(f"warmup scan: {e}")
-    return False
+        logger.warning(f"DB channel not cached yet: {str(e)[:200]}")
+        return False
 
 
 async def async_main():
     await app.start()
     logger.info("Client started")
     await asyncio.sleep(0.5)
-    if FILTER_CHANNEL:
-        try:
-            if not await warmup_db_channel(app):
-                logger.warning("DB channel peer not cached yet - forward one post from the DB channel once")
-        except Exception as e:
-            logger.error(f"warmup: {e}")
-    await app.idle()
+    try:
+        if await restore_db_peer(app):
+            _r = await resolve_channel(app)
+            logger.info(f"DB channel ready: {_r}")
+        else:
+            await warmup_db_channel(app)
+    except Exception as e:
+        logger.error(f"peer setup: {e}")
+    while True:
+        await asyncio.sleep(3600)
 
 
 if __name__ == "__main__":
