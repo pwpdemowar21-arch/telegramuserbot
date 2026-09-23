@@ -17,6 +17,8 @@ except RuntimeError:
 
 from pyrogram import Client, filters, idle
 from pyrogram.errors import FloodWait
+from pyrogram.raw.functions.channels import GetChannels
+from pyrogram.raw.types import InputChannel
 from pyrogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 logging.basicConfig(
@@ -43,7 +45,7 @@ DB_PEER_HASH = os.environ.get("DB_PEER_HASH", "").strip()
 DB_PEER_HASH_FILE = os.path.join(
     tempfile.gettempdir(), "db_peer_hash.txt"
 )
-BOT_VERSION = "v21"
+BOT_VERSION = "v22"
 
 URL_PATTERN = re.compile(r"(?:https?://|www\.|t\.me/)\S+", re.IGNORECASE)
 MYANMAR_PATTERN = re.compile(r"[\u1000-\u109F]")
@@ -642,24 +644,32 @@ async def resolve_channel(client):
             f"resolve_channel: direct get_chat({s}) failed -> {type(e).__name__}: {e}"
         )
     try:
-        await client.storage.update_peers([(cid, 0, "channel", "", "")])
+        raw_id = cid if cid > 0 else cid + 1000000000000
+        res = await client.invoke(
+            GetChannels(id=[InputChannel(channel_id=raw_id, access_hash=0)])
+        )
+        await client.fetch_peers(res)
         chat = await client.get_chat(cid)
         _resolved_channel = chat.id
-        logger.info(
-            f"resolve_channel: membership-auth (access_hash=0) SUCCESS for {s} — "
-            "bot is admin, channel resolved"
-        )
+        try:
+            pp = await client.storage.get_peer_by_id(cid)
+            logger.info(
+                f"resolve_channel: GetChannels(access_hash=0) SUCCESS for {s} — "
+                f"bot is member/admin, real hash cached: {pp[1]}"
+            )
+        except Exception:
+            pass
         return chat.id
     except Exception as e2:
         logger.error(
-            f"resolve_channel: membership-auth failed for {s} -> {type(e2).__name__}: {e2}"
+            f"resolve_channel: GetChannels fallback failed for {s} -> "
+            f"{type(e2).__name__}: {e2}"
         )
         raise ValueError(
             f"DB channel ကို မရပါဘူး — FILTER_CHANNEL (`{ref}`).\n"
-            f"ဒါဆို bot က channel admin မဟုတ် / FILTER_CHANNEL ID မှား ဖြစ်နေတယ်။\n"
-            f"ဒီအတိုင်း လုပ်ကြည့်:\n"
-            f"1) DB channel ထဲ မက်ဆေ့တစ်ခုခု post ထည့်ပါ\n"
-            f"2) 5 စက္ကန့်စောင့် → `/save`\n"
+            f"ဒါဆို bot က channel admin/member မဟုတ် (သို့) FILTER_CHANNEL ID မှား ဖြစ်နေတယ်။\n"
+            f"1) DB channel ထဲ မက်ဆေ့တစ်ခုခု post ထည့်ပြီး 5 စက္ကန့်စောင့်ပြီး `/save` ထပ်ရိုက်ပါ\n"
+            f"2) မရသေးရင် bot ကို channel admin ထပ်သေချာထည့်ပြီး `/save` ထပ်ရိုက်ပါ\n"
             f"\n(error: {e2})"
         ) from e2
 
