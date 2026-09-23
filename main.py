@@ -39,7 +39,7 @@ OMDB_API_KEY = os.environ.get("OMDB_API_KEY", "").strip()
 TMDB_API_KEY = os.environ.get("TMDB_API_KEY", "").strip()
 DATA_FILE = os.environ.get("DATA_FILE", "filters.json")
 DB_PEER_HASH = os.environ.get("DB_PEER_HASH", "").strip()
-BOT_VERSION = "v14"
+BOT_VERSION = "v15"
 
 URL_PATTERN = re.compile(r"(?:https?://|www\.|t\.me/)\S+", re.IGNORECASE)
 MYANMAR_PATTERN = re.compile(r"[\u1000-\u109F]")
@@ -625,6 +625,19 @@ async def resolve_channel(client):
     return chat.id
 
 
+if FILTER_CHANNEL:
+
+    @app.on_message(filters.chat(int(FILTER_CHANNEL)))
+    async def handle_db_channel_post(_, message: Message):
+        try:
+            p = await app.storage.get_peer_by_id(int(FILTER_CHANNEL))
+            logger.info(
+                f"DB channel post seen: id={p[0]} hash={p[1]} title={(message.chat.title or '')[:30]}"
+            )
+        except Exception:
+            logger.info("DB channel post seen (peer not cached yet)")
+
+
 HELP_TEXT = (
     "🎬 Movie Vault Bot (File Saving)\n\n"
     "📥 **Movie သိမ်းခြင်း:**\n"
@@ -672,7 +685,13 @@ async def dm_debug(rep):
             chan_line = f"• DB channel: `{chan_id}` ✅"
     except Exception as e:
         chan_line = f"• DB channel: ⚠️ {str(e)[:140]}"
-        hash_line = ""
+        hash_line = "• DB peer hash: (not cached)"
+    if "(not cached)" in hash_line:
+        hash_line += (
+            "\n💡 **hash ရဖို့:** DB channel (MyDatabasechannel) ထဲမှာ "
+            "post တစ်ခုခု ပို့/forward လုပ်ပါ (bot admin ဖြစ်နေရမယ်) → "
+            "Logs မှာ `DB channel post seen ... hash=...` ပေါ်ရင် ဒီနေရာမှာ နံပါတ်တွေ့မယ်"
+        )
     chat_lines = ["(bots က chats စာရင်း မရနိုင်ဘူး — channel ID ရဖို့ channel post တစ်ခုကို bot ဆီ forward ပို့ပါ)"]
     chats_txt = "\n".join(chat_lines)
     lines = [
