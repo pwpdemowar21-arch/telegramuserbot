@@ -550,9 +550,25 @@ async def start_help(_, message: Message):
     await message.reply_text(HELP_TEXT)
 
 
-@app.on_message(filters.command(["stats", "count"]))
+@app.on_message(filters.command(["stats", "count", "debug"]))
 async def stats_cmd(_, message: Message):
     if message.from_user and message.from_user.id not in ALLOWED_USERS:
+        return
+    if message.command and message.command[0] == "debug":
+        lines = [
+            "🧪 **Debug info**",
+            f"• API_ID: `{'set' if API_ID else 'MISSING'}`",
+            f"• API_HASH: `{'set' if API_HASH else 'MISSING'}`",
+            f"• BOT_TOKEN: `{'set (' + BOT_TOKEN[:8] + '...)' if BOT_TOKEN else 'MISSING'}`",
+            f"• ALLOWED_USERS: `{ALLOWED_USERS}`",
+            f"• FILTER_CHANNEL: `{FILTER_CHANNEL or 'MISSING'}`",
+            f"• GROUPS: `{GROUPS}`",
+            f"• MongoDB: `{'ON' if store.mongo else 'JSON (filters.json)'}`",
+            f"• TMDB: `{'set' if TMDB_API_KEY else 'no'}` / OMDB: `{'set' if OMDB_API_KEY else 'no'}`",
+            f"• DB movies: `{store.count()}`",
+            f"• pending: `{len(pending)}`",
+        ]
+        await message.reply_text("\n".join(lines))
         return
     cnt = store.count()
     await message.reply_text(
@@ -649,9 +665,17 @@ async def buffer_messages(_, message: Message):
 @app.on_message(filters.command("save") & filters.private & filters.user(ALLOWED_USERS))
 async def save_cmd(_, message: Message):
     global pending
-    if not pending:
-        await message.reply_text("📝 ပို့ရမယ့် post တွေ မရှိသေးပါဘူး။ Poster/စာသား/video တွေ forward ပို့ပြီး /save ရိုက်ပါ။")
-        return
+    logger.info(f"save_cmd triggered by {message.from_user.id if message.from_user else '?'}, pending={len(pending)}")
+    try:
+        if not pending:
+            await message.reply_text(
+                "📝 Post တွေ မရောက်သေးပါဘူး။\n"
+                "Poster/စာသား/video တွေ forward ပို့ပြီးမှ /save ရိုက်ပါ။\n"
+                "(မင်း /stats ရိုက်ပြီး pending အရေအတွက် ကြည့်လို့ရတယ်)"
+            )
+            return
+    except Exception:
+        pass
 
     await message.reply_text(f"⏳ သိမ်းနေပါပြီ... ({len(pending)} ခု)")
 
