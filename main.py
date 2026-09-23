@@ -374,9 +374,14 @@ LANG_TO_TAG = {
 }
 
 
+LOOKUP_CACHE = {}
+
+
 def tmdb_lookup(title):
     if not TMDB_API_KEY or not title:
         return ""
+    if title in LOOKUP_CACHE:
+        return LOOKUP_CACHE[title]
     try:
         import json as _json
         import urllib.parse as _up
@@ -391,21 +396,27 @@ def tmdb_lookup(title):
             url = f"https://api.themoviedb.org/3/search/movie?api_key={TMDB_API_KEY}&query={q}"
             req = _ur.Request(url)
 
-        with _ur.urlopen(req, timeout=10) as r:
+        with _ur.urlopen(req, timeout=5) as r:
             data = _json.load(r)
         results = data.get("results") or []
-        if not results:
-            return ""
-        lang = (results[0].get("original_language") or "").lower()
-        return LANG_TO_TAG.get(lang, "")
+        tag = ""
+        if results:
+            lang = (results[0].get("original_language") or "").lower()
+            tag = LANG_TO_TAG.get(lang, "")
+        LOOKUP_CACHE[title] = tag
+        return tag
     except Exception as e:
         logger.error(f"tmdb lookup ({title}): {e}")
+        LOOKUP_CACHE[title] = ""
     return ""
 
 
 def omdb_lookup(title):
     if not OMDB_API_KEY or not title:
         return ""
+    key = "omdb:" + title
+    if key in LOOKUP_CACHE:
+        return LOOKUP_CACHE[key]
     try:
         import json as _json
         import urllib.parse as _up
@@ -413,12 +424,16 @@ def omdb_lookup(title):
 
         q = _up.quote(title)
         url = f"https://www.omdbapi.com/?t={q}&apikey={OMDB_API_KEY}"
-        with _ur.urlopen(url, timeout=10) as r:
+        with _ur.urlopen(url, timeout=5) as r:
             data = _json.load(r)
+        country = ""
         if data.get("Response") == "True":
-            return (data.get("Country") or "").strip()
+            country = (data.get("Country") or "").strip()
+        LOOKUP_CACHE[key] = country
+        return country
     except Exception as e:
         logger.error(f"omdb lookup ({title}): {e}")
+        LOOKUP_CACHE[key] = ""
     return ""
 
 
@@ -769,6 +784,8 @@ async def do_save(rep):
         pass
 
     logger.info(f"save: started by {uid}, pending={len(pending)}")
+    await _status(f"⏳ စတင်နေပါပြီ... **{len(pending)} ခု**")
+    await asyncio.sleep(0.5)
 
     async def pace():
         await asyncio.sleep(3)
@@ -803,6 +820,7 @@ async def do_save(rep):
 
                 synopsis = clean_text(raw_synopsis)
                 title = extract_title(synopsis) or extract_title(raw_synopsis) or "Unknown"
+                await _status(f"⏳ သိမ်းနေပါပြီ... **{i}/{total_entries}** 🎬 {title}")
                 num = store.next_num()
                 if first_num is None:
                     first_num = num
@@ -820,20 +838,26 @@ async def do_save(rep):
                 type_tag = "#series" if is_series else "#movie"
                 tags = " ".join([t for t in (country_tag, type_tag) if t])
                 header = f"🏷️ #{num} {tags}".strip()
+                from_caption = bool(
+                    (videos and (videos[0].caption or "").strip())
+                    or (poster and (poster.caption or "").strip())
+                )
+                merge_cap = from_caption and bool(synopsis)
 
-                await _status(f"⏳ သိမ်းနေပါပြီ... **{i}/{total_entries}** 🎬 {title}")
+                def build_cap():
+                    return f"{header}\n\n{synopsis}\n\n{tags}" if merge_cap else header
 
                 poster_msg_id = None
                 if poster:
-                    pm = await send_media(app, db_chat, poster, header)
+                    pm = await send_media(app, db_chat, poster, build_cap())
                     poster_msg_id = pm.id
                     await pace()
                 elif not videos:
-                    await app.send_message(db_chat, header)
+                    await app.send_message(db_chat, build_cap())
                     await pace()
 
                 synopsis_msg_id = None
-                if synopsis:
+                if synopsis and not from_caption:
                     sm = await app.send_message(
                         db_chat,
                         f"{header}\n\n{synopsis}\n\n{tags}",
@@ -842,8 +866,9 @@ async def do_save(rep):
                     await pace()
 
                 video_msg_ids = []
-                for v in videos:
-                    vm = await send_media(app, db_chat, v, header)
+                for idx, v in enumerate(videos):
+                    cap = build_cap() if (idx == 0 and not poster and merge_cap) else header
+                    vm = await send_media(app, db_chat, v, cap)
                     video_msg_ids.append(vm.id)
                     await pace()
 
