@@ -710,43 +710,45 @@ async def dm_admin(rep):
         )
 
 
-@app.on_message(
-    filters.chat(FILTER_CHANNEL)
-& ADMIN_FILTER
-    & (filters.media | filters.text)
-    & ~filters.command(["start", "help", "stats", "count", "clear", "save"])
-)
-async def handle_channel_direct(_, message: Message):
-    if message.media_group_id:
-        try:
-            group = await message._client.get_media_group(message.chat.id, message.id)
-        except Exception:
+if FILTER_CHANNEL:
+
+    @app.on_message(
+        filters.chat(FILTER_CHANNEL)
+        & ADMIN_FILTER
+        & (filters.media | filters.text)
+        & ~filters.command(["start", "help", "stats", "count", "clear", "save"])
+    )
+    async def handle_channel_direct(_, message: Message):
+        if message.media_group_id:
+            try:
+                group = await message._client.get_media_group(message.chat.id, message.id)
+            except Exception:
+                return
+            first = min(group, key=lambda m: m.id)
+            if message.id != first.id:
+                return
+            messages = group
+        else:
+            messages = [message]
+
+        texts = [(m.caption or m.text or "") for m in messages]
+        need_clean = any(has_url(t) or MYANMAR_PATTERN.search(t) for t in texts)
+        if not need_clean:
             return
-        first = min(group, key=lambda m: m.id)
-        if message.id != first.id:
-            return
-        messages = group
-    else:
-        messages = [message]
 
-    texts = [(m.caption or m.text or "") for m in messages]
-    need_clean = any(has_url(t) or MYANMAR_PATTERN.search(t) for t in texts)
-    if not need_clean:
-        return
+        for m in messages:
+            try:
+                await m.delete()
+            except Exception as e:
+                logger.error(f"delete: {e}")
 
-    for m in messages:
-        try:
-            await m.delete()
-        except Exception as e:
-            logger.error(f"delete: {e}")
-
-    for m in sorted(messages, key=lambda x: x.id):
-        cap = clean_text(m.caption) if m.caption else None
-        try:
-            db_chat = await resolve_channel(m._client)
-            await send_media(app, db_chat, m, cap or None)
-        except Exception as e:
-            logger.error(f"repost: {e}")
+        for m in sorted(messages, key=lambda x: x.id):
+            cap = clean_text(m.caption) if m.caption else None
+            try:
+                db_chat = await resolve_channel(m._client)
+                await send_media(app, db_chat, m, cap or None)
+            except Exception as e:
+                logger.error(f"repost: {e}")
 
 
 buffer_status = {}
@@ -1254,8 +1256,8 @@ if __name__ == "__main__":
         asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
     if not (API_ID and API_HASH and BOT_TOKEN):
         raise SystemExit("API_ID / API_HASH / BOT_TOKEN env vars required")
-    if not FILTER_CHANNEL:
-        raise SystemExit("FILTER_CHANNEL env var required")
+    if not FILTER_CHANNEL and not SEARCH_CHANNELS:
+        raise SystemExit("FILTER_CHANNEL or SEARCH_CHANNELS env var required")
     threading.Thread(target=run_web, daemon=True).start()
     logger.info("Starting Movie Vault Bot...")
     app.run()
