@@ -663,6 +663,15 @@ async def dm_debug(rep):
             chan_line = f"• DB channel: `{chan_id}` ✅"
     except Exception as e:
         chan_line = f"• DB channel: ⚠️ {str(e)[:160]}"
+    chat_lines = []
+    try:
+        async for d in app.get_dialogs(limit=40):
+            ch = d.chat
+            t = getattr(ch, "title", "") or getattr(ch, "first_name", "") or getattr(ch, "username", "") or ""
+            chat_lines.append(f"{ch.id}: {t[:28]}")
+    except Exception as e:
+        chat_lines.append(f"get_dialogs error: {e}")
+    chats_txt = "\n".join(chat_lines) or "(none)"
     lines = [
         "🧪 **Debug info**",
         f"• API_ID: `{'set' if API_ID else 'MISSING'}`",
@@ -676,6 +685,9 @@ async def dm_debug(rep):
         f"• TMDB: `{'set' if TMDB_API_KEY else 'no'}` / OMDB: `{'set' if OMDB_API_KEY else 'no'}`",
         f"• DB movies: `{store.count()}`",
         f"• pending: `{len(pending)}`",
+        "",
+        "🗂️ Chats (bot ရှိနေတဲ့ chats):",
+        chats_txt,
     ]
     await rep.reply_text("\n".join(lines))
 
