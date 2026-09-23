@@ -43,7 +43,7 @@ DB_PEER_HASH = os.environ.get("DB_PEER_HASH", "").strip()
 DB_PEER_HASH_FILE = os.path.join(
     tempfile.gettempdir(), "db_peer_hash.txt"
 )
-BOT_VERSION = "v20"
+BOT_VERSION = "v21"
 
 URL_PATTERN = re.compile(r"(?:https?://|www\.|t\.me/)\S+", re.IGNORECASE)
 MYANMAR_PATTERN = re.compile(r"[\u1000-\u109F]")
@@ -622,32 +622,46 @@ async def resolve_channel(client):
     if not ref:
         raise ValueError("FILTER_CHANNEL env var MISSING")
     s = str(ref).strip()
+    if not s.lstrip("-").isdigit():
+        chat = await client.get_chat(s)
+        _resolved_channel = chat.id
+        return chat.id
+    cid = int(s)
     try:
-        search_ref = int(s) if s.lstrip("-").isdigit() else s
         try:
-            cached = await client.storage.get_peer_by_id(int(search_ref))
+            cached = await client.storage.get_peer_by_id(cid)
             logger.info(f"resolve_channel: target {s} -> cached peer {cached}")
         except Exception:
             logger.warning(f"resolve_channel: target {s} NOT in storage (never saw channel)")
-        chat = await client.get_chat(search_ref)
+        chat = await client.get_chat(cid)
+        _resolved_channel = chat.id
+        return chat.id
     except Exception as e:
-        logger.error(f"resolve_channel: get_chat({s}) failed -> {type(e).__name__}: {e}")
-        hint = ""
-        if "Peer id invalid" in str(e) or "peer id" in str(e).lower():
-            hint = (
-                "\n💡 Bot က channel ထဲက update တစ်ခု မမြင်ရသေးလို့ပါ။\n"
-                "ဒီအဆင့်တွေ လုပ်ပါ:\n"
-                "1) DB channel ထဲ **message တစ်ခုခု ပို့ပါ** (ဥပမာ movie post forward)\n"
-                "2) 5 စက္ကန့် စောင့်ပြီး `/save` ထပ်ရိုက်ပါ (redeploy မလိုဘူး)\n"
-                "3) မရသေးရင် `@getmyid_bot` ဆီ channel post ကို forward ပို့ပြီး ထွက်လာတဲ့ **-100... ID** အတိအကျကို env ထဲ ထည့်ပါ"
-            )
+        await asyncio.sleep(1)
+        logger.warning(
+            f"resolve_channel: direct get_chat({s}) failed -> {type(e).__name__}: {e}"
+        )
+    try:
+        await client.storage.update_peers([(cid, 0, "channel", "", "")])
+        chat = await client.get_chat(cid)
+        _resolved_channel = chat.id
+        logger.info(
+            f"resolve_channel: membership-auth (access_hash=0) SUCCESS for {s} — "
+            "bot is admin, channel resolved"
+        )
+        return chat.id
+    except Exception as e2:
+        logger.error(
+            f"resolve_channel: membership-auth failed for {s} -> {type(e2).__name__}: {e2}"
+        )
         raise ValueError(
-            f"DB channel ကို မရပါဘူး — FILTER_CHANNEL (`{ref}`) ကို စစ်ပါ:"
-            f" bot admin ဖြစ်ဖို့လို / ID မှန်ဖို့လို{hint}"
-            f"\n({e})"
-        ) from e
-    _resolved_channel = chat.id
-    return chat.id
+            f"DB channel ကို မရပါဘူး — FILTER_CHANNEL (`{ref}`).\n"
+            f"ဒါဆို bot က channel admin မဟုတ် / FILTER_CHANNEL ID မှား ဖြစ်နေတယ်။\n"
+            f"ဒီအတိုင်း လုပ်ကြည့်:\n"
+            f"1) DB channel ထဲ မက်ဆေ့တစ်ခုခု post ထည့်ပါ\n"
+            f"2) 5 စက္ကန့်စောင့် → `/save`\n"
+            f"\n(error: {e2})"
+        ) from e2
 
 
 if FILTER_CHANNEL:
