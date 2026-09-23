@@ -936,10 +936,23 @@ ADMIN_MENU = InlineKeyboardMarkup(
 
 @app.on_message(filters.command("admin") & filters.private & ADMIN_FILTER)
 async def admin_cmd(_, message: Message):
-    await message.reply_text(
-        "👑 **Admin Menu** - အောက်က ခလုတ်တွေ နှိပ်ပြီး အလုပ်လုပ်လို့ရပါတယ်",
-        reply_markup=ADMIN_MENU,
-    )
+    logger.info("admin_cmd triggered")
+    try:
+        await message.reply_text(
+            "👑 **Admin Menu** - အောက်က ခလုတ်တွေ နှိပ်ပြီး အလုပ်လုပ်လို့ရပါတယ်",
+            reply_markup=ADMIN_MENU,
+        )
+    except Exception:
+        logger.exception("admin_cmd reply_markup failed")
+        await message.reply_text(
+            "👑 **Admin Menu** (plain text - keyboard error ဖြစ်နေလို့)\n\n"
+            "• 💾 **/save** - ပို့ထားတဲ့ post များကို သိမ်းရန်\n"
+            "• 🧹 **/clear** - စာရင်းရှင်းရန်\n"
+            "• 📊 **/stats** - စာရင်းကြည့်ရန်\n"
+            "• 🧪 **/debug** - config စစ်ရန်\n"
+            "• 🏷️ **/tag korean** - ကိုယ်တိုင်နိုင်ငံ tag\n\n"
+            "Post ပို့နည်း: poster/ဇာတ်ညွှန်း/video forward ပို့ပြီး /save"
+        )
 
 
 @app.on_callback_query(ADMIN_FILTER)
