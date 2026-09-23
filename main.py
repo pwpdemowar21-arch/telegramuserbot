@@ -45,7 +45,7 @@ DB_PEER_HASH = os.environ.get("DB_PEER_HASH", "").strip()
 DB_PEER_HASH_FILE = os.path.join(
     tempfile.gettempdir(), "db_peer_hash.txt"
 )
-BOT_VERSION = "v25"
+BOT_VERSION = "v26"
 
 URL_PATTERN = re.compile(r"(?:https?://|www\.|t\.me/)\S+", re.IGNORECASE)
 MYANMAR_PATTERN = re.compile(r"[\u1000-\u109F]")
@@ -744,8 +744,8 @@ HELP_TEXT = (
     "📥 **Movie သိမ်းခြင်း:**\n"
     "• သူများချန်နယ်က movie post ကို forward လုပ်ပြီး ဒီ bot ဆီ ပို့ပါ\n"
     "• Poster(ပုံ) နှင့် movie(video) နှင့် ဇာတ်ညွှန်းတွေ အကုန်ပို့ပါ\n"
-    "• 🏷️ Country tag သတ်မှတ်ရန်: `/tag korean` (မသတ်မှတ်ရင် အလိုအလျောက် TMDb/OMDb ကရှာမယ်)\n"
-    "• ပြီးရင် **/save** ရိုက်ပါ - caption မှာ **#country tag** + ဇာတ်ညွှန်းစာတွေ နဲ့ DB channel ထဲ သိမ်းပေးမယ်\n"
+    "• သိမ်းတဲ့ **caption (post)** တိုင်း ရှေ့မှာ **#နံပါတ်** ပါမယ် — movie(video) တွေမှာ မပါဘူး\n"
+    "• ပြီးရင် **/save** ရိုက်ပါ - caption ရှေ့မှာ **#နံပါတ်** + ဇာတ်ညွှန်းစာတွေ နဲ့ DB channel ထဲ သိမ်းပေးမယ်\n"
     "• /admin - Admin Menu (ခလုတ်တွေနဲ့ အလုပ်လုပ်လို့ရတယ်)\n"
     "• /clear - စာရင်းရှင်းပြီး အသစ်စတင်မယ်\n\n"
     "📊 /stats - သိမ်းထားတဲ့ movie အရေအတွက်\n"
@@ -850,7 +850,7 @@ async def dm_tag(rep, arg):
         return
     raw = arg.strip().lower().split()[0]
     current_tag = raw if raw.startswith("#") else "#" + raw
-    await rep.reply_text(f"🏷️ Country tag သတ်မှတ်ပြီးပါပြီ: **{current_tag}**\nPost တွေပို့ပြီး /save ရိုက်ပါ")
+    await rep.reply_text(f"🏷️ Tag သတ်မှတ်ပြီးပါပြီ (အခု auto-tag မထည့်တော့ပါ): **{current_tag}**\nPost တွေပို့ပြီး /save ရိုက်ပါ")
 
 
 async def dm_admin(rep):
@@ -1009,7 +1009,7 @@ async def dm_router(_, message: Message):
 
     if text.startswith("#") and " " not in text:
         current_tag = text.lower()
-        await message.reply_text(f"🏷️ Country tag သတ်မှတ်ပြီးပါပြီ: **{current_tag}**\nPost တွေပို့ပြီး /save ရိုက်ပါ")
+        await message.reply_text(f"🏷️ Tag သတ်မှတ်ပြီးပါပြီ (အခု auto-tag မထည့်တော့ပါ): **{current_tag}**\nPost တွေပို့ပြီး /save ရိုက်ပါ")
         return
 
     attr, _ = msg_media_file(message)
@@ -1172,44 +1172,28 @@ async def do_save(rep):
                 last_num = num
                 last_title = title
 
-                country_tag = current_tag or ""
-                if not country_tag:
-                    country_tag = tmdb_lookup(title)
-                if not country_tag:
-                    country_tag = country_to_tag(omdb_lookup(title))
-                if not country_tag:
-                    country_tag = detect_country(raw_synopsis)
-                tags = country_tag or ""
-
-                def cap_text(include_synopsis=True):
-                    parts = []
-                    if tags:
-                        parts.append(tags)
-                    if include_synopsis and synopsis:
-                        parts.append(synopsis)
-                    return "\n\n".join(parts)
+                post_caption = f"#{num}" + (f"\n\n{synopsis}" if synopsis else "")
 
                 poster_msg_id = None
                 if poster:
-                    pm = await send_media(app, db_chat, poster, cap_text(True))
+                    pm = await send_media(app, db_chat, poster, post_caption)
                     poster_msg_id = pm.id
                     await pace()
                 elif not videos:
-                    await app.send_message(db_chat, cap_text(True) or "(no caption)")
+                    await app.send_message(db_chat, post_caption or "(no caption)")
                     await pace()
 
                 video_msg_ids = []
-                for idx, v in enumerate(videos):
-                    include = idx == 0 and not poster
-                    cap = cap_text(include)
-                    vm = await send_media(app, db_chat, v, cap or None)
+                for v in videos:
+                    video_cap = synopsis or None if not poster else None
+                    vm = await send_media(app, db_chat, v, video_cap)
                     video_msg_ids.append(vm.id)
                     await pace()
 
                 rec = {
                     "num": num,
                     "title": title,
-                    "tag": country_tag,
+                    "tag": "",
                     "type": "series" if len(videos) > 1 else "movie",
                     "chat": str(db_chat),
                     "poster_msg": poster_msg_id,
@@ -1276,7 +1260,7 @@ async def admin_menu_cb(client: Client, cb: CallbackQuery):
             "1. Poster ပုံ/စာသား/video တွေကို ဒီ bot ဆီ forward ပို့ပါ\n"
             "2. 📥 အခြေအနေမှာ လက်ခံရရှိကြောင်း ပြမယ်\n"
             "3. အကုန်ပို့ပြီးရင် **💾 Save** နှိပ်ပါ\n"
-            "4. DB channel မှာ **#country tag + caption** နဲ့ သိမ်းပြီး ✅ ပြန်ပြမယ်\n\n"
+            "4. DB channel မှာ **#နံပါတ် + caption** နဲ့ သိမ်းပြီး ✅ ပြန်ပြမယ်\n\n"
             "🏷️ Tag: #korean စသည်ဖြင့် ကိုယ်တိုင်သတ်မှတ်ချင်ရင် /tag korean ရိုက်ပါ",
             reply_markup=ADMIN_MENU,
         )
