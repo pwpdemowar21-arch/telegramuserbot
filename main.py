@@ -41,6 +41,7 @@ MONGODB_URI = os.environ.get("MONGODB_URI", "").strip()
 OMDB_API_KEY = os.environ.get("OMDB_API_KEY", "").strip()
 TMDB_API_KEY = os.environ.get("TMDB_API_KEY", "").strip()
 DATA_FILE = os.environ.get("DATA_FILE", "filters.json")
+BOT_VERSION = "v5"
 
 URL_PATTERN = re.compile(r"(?:https?://|www\.|t\.me/)\S+", re.IGNORECASE)
 MYANMAR_PATTERN = re.compile(r"[\u1000-\u109F]")
@@ -674,6 +675,7 @@ async def dm_debug(rep):
     chats_txt = "\n".join(chat_lines) or "(none)"
     lines = [
         "🧪 **Debug info**",
+        f"• Version: `{BOT_VERSION}`",
         f"• API_ID: `{'set' if API_ID else 'MISSING'}`",
         f"• API_HASH: `{'set' if API_HASH else 'MISSING'}`",
         f"• BOT_TOKEN: `{'set (' + BOT_TOKEN[:8] + '...)' if BOT_TOKEN else 'MISSING'}`",
