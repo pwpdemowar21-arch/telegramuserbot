@@ -10,13 +10,11 @@ services:
         sync: false
       - key: API_HASH
         sync: false
-      - key: SESSION_STRING
+      - key: BOT_TOKEN
         sync: false
       - key: FILTER_CHANNEL
         sync: false
-      - key: SEARCH_CHANNELS
-        sync: false
-      - key: GROUPS
+      - key: DB_PEER_HASH
         sync: false
       - key: ALLOWED_USERS
         sync: false
@@ -26,3 +24,5 @@ services:
         sync: false
       - key: TMDB_API_KEY
         sync: false
+      - key: DATA_FILE
+        value: filters.json

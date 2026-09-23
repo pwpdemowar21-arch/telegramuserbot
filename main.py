@@ -34,20 +34,15 @@ ALLOWED_USERS = [
 ]
 ADMIN_FILTER = filters.user(ALLOWED_USERS) if ALLOWED_USERS else filters.all
 FILTER_CHANNEL = os.environ.get("FILTER_CHANNEL", "").strip()
-GROUPS = [g.strip() for g in os.environ.get("GROUPS", "").split(",") if g.strip()]
-SEARCH_CHANNELS = [
-    c.strip() for c in os.environ.get("SEARCH_CHANNELS", "").split(",") if c.strip()
-]
 MONGODB_URI = os.environ.get("MONGODB_URI", "").strip()
 OMDB_API_KEY = os.environ.get("OMDB_API_KEY", "").strip()
 TMDB_API_KEY = os.environ.get("TMDB_API_KEY", "").strip()
 DATA_FILE = os.environ.get("DATA_FILE", "filters.json")
 DB_PEER_HASH = os.environ.get("DB_PEER_HASH", "").strip()
-BOT_VERSION = "v11"
+BOT_VERSION = "v12"
 
 URL_PATTERN = re.compile(r"(?:https?://|www\.|t\.me/)\S+", re.IGNORECASE)
 MYANMAR_PATTERN = re.compile(r"[\u1000-\u109F]")
-SEARCH_PREFIX = re.compile(r"^(?:/|!)?movie\s+(.+)$", re.IGNORECASE)
 JUNK_PATTERNS = [
     r"auto\s*delete",
     r"auto.?gone",
@@ -170,10 +165,6 @@ def save_json(data):
 store = Store()
 pending = []
 current_tag = ""
-
-
-def has_url(text):
-    return bool(text) and bool(URL_PATTERN.search(text))
 
 
 def clean_text(text):
@@ -460,39 +451,6 @@ def extract_title(text):
     return title
 
 
-def find_best(movies, text):
-    m = SEARCH_PREFIX.match(text)
-    if m:
-        kw = m.group(1).strip()
-        if not kw:
-            return None
-        if kw.startswith("#"):
-            tag = kw.lower()
-            matches = [rec for rec in movies if (rec.get("tag") or "").lower() == tag]
-            if not matches:
-                return None
-            return {"multi": matches}
-        keywords = set(kw.lower().split())
-        scored = []
-        for rec in movies:
-            title_low = (rec.get("title") or "").lower()
-            title_set = set(title_low.split())
-            hit = keywords & title_set
-            if not hit:
-                continue
-            score = 10 * len(hit) if keywords.issubset(title_set) else len(hit)
-            scored.append((score, title_low.startswith(kw.lower()), rec))
-        if not scored:
-            return None
-        scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
-        return scored[0][2]
-    low = text.lower()
-    for rec in movies:
-        if (rec.get("title") or "").lower() == low:
-            return rec
-    return None
-
-
 def msg_media_file(message):
     for attr in ("video", "document", "audio", "photo", "animation", "voice"):
         obj = getattr(message, attr, None)
@@ -569,72 +527,17 @@ async def resolve_channel(client):
     return chat.id
 
 
-_search_chat_cache = {}
-
-
-async def resolve_search_chat(client, ref):
-    key = str(ref)
-    if key in _search_chat_cache:
-        return _search_chat_cache[key]
-    s = key.strip()
-    if s.lstrip("-").isdigit():
-        _search_chat_cache[key] = int(s)
-        return _search_chat_cache[key]
-    try:
-        chat = await client.get_chat(ref)
-        _search_chat_cache[key] = chat.id
-    except Exception as e:
-        logger.error(f"SEARCH_CHANNELS resolve {ref!r}: {e}")
-        _search_chat_cache[key] = None
-    return _search_chat_cache[key]
-
-
-async def search_from_channels(client, query, limit=4):
-    results = []
-    for ref in SEARCH_CHANNELS:
-        cid = await resolve_search_chat(client, ref)
-        if cid is None:
-            continue
-        try:
-            async for m in client.search_messages(cid, query, limit=limit):
-                if len(results) >= limit:
-                    break
-                if m.media_group_id or m.media or (m.text or "").strip():
-                    results.append((cid, m))
-        except Exception as e:
-            logger.error(f"search {ref} ({query}): {e}")
-        if len(results) >= limit:
-            break
-    return results
-
-
-async def forward_search_result(client, chat_id, cid, m):
-    try:
-        if m.media_group_id:
-            group = await client.get_media_group(cid, m.id)
-            ids = [x.id for x in group]
-            await client.copy_media_group(chat_id, cid, ids)
-        else:
-            await client.copy_message(chat_id, cid, m.id)
-    except Exception as e:
-        logger.error(f"forward search hit: {e}")
-        raise
-
-
 HELP_TEXT = (
-    "🎬 Movie Vault Bot\n\n"
-    "📥 **Movie သိမ်းခြင်း (Admin):**\n"
+    "🎬 Movie Vault Bot (File Saving)\n\n"
+    "📥 **Movie သိမ်းခြင်း:**\n"
     "• သူများချန်နယ်က movie post ကို forward လုပ်ပြီး ဒီ bot ဆီ ပို့ပါ\n"
     "• Poster(ပုံ) နှင့် movie(video) နှင့် ဇာတ်ညွှန်းတွေ အကုန်ပို့ပါ\n"
-    "• /tag <country> - နိုင်ငံ hashtag သတ်မှတ်ပါ (ဥပမာ /tag korean)\n"
-    "• ပြီးရင် /save ရိုက်ပါ - နံပါတ်စဉ်နဲ့ DB channel ထဲ သိမ်းပေးမယ်\n"
+    "• 🏷️ Country tag သတ်မှတ်ရန်: `/tag korean` (မသတ်မှတ်ရင် အလိုအလျောက် TMDb/OMDb ကရှာမယ်)\n"
+    "• ပြီးရင် **/save** ရိုက်ပါ - နံပါတ်စဉ်နဲ့ DB channel ထဲ သိမ်းပေးမယ်\n"
     "• /admin - Admin Menu (ခလုတ်တွေနဲ့ အလုပ်လုပ်လို့ရတယ်)\n"
     "• /clear - စာရင်းရှင်းပြီး အသစ်စတင်မယ်\n\n"
-    "🔍 **Group ထဲကလူတွေ (Search):**\n"
-    "• `movie <နာမည်>` ရိုက်ရှာရင် movie file ပို့ပေးမယ်\n"
-    "• `movie #korean` ဆို Country အလိုက် ရှာပါတယ်\n"
-    "• ⛔ Group ထဲ links ပို့ရင် ဖျက်ပါတယ်\n\n"
-    "📊 /stats - သိမ်းထားတဲ့ movie အရေအတွက်"
+    "📊 /stats - သိမ်းထားတဲ့ movie အရေအတွက်\n"
+    "🧪 /debug - config စစ်ဆေးရန်"
 )
 
 
@@ -684,7 +587,6 @@ async def dm_debug(rep):
         f"• FILTER_CHANNEL: `{FILTER_CHANNEL or 'MISSING'}`",
         chan_line,
         hash_line,
-        f"• GROUPS: `{GROUPS}`",
         f"• MongoDB: `{'ON' if store.mongo else 'JSON (filters.json)'}`",
         f"• TMDB: `{'set' if TMDB_API_KEY else 'no'}` / OMDB: `{'set' if OMDB_API_KEY else 'no'}`",
         f"• DB movies: `{store.count()}`",
@@ -740,47 +642,6 @@ async def dm_admin(rep):
             "• 🏷️ **/tag korean** - ကိုယ်တိုင်နိုင်ငံ tag\n\n"
             "Post ပို့နည်း: poster/ဇာတ်ညွှန်း/video forward ပို့ပြီး /save"
         )
-
-
-if FILTER_CHANNEL:
-
-    @app.on_message(
-        filters.chat(FILTER_CHANNEL)
-        & ADMIN_FILTER
-        & (filters.media | filters.text)
-        & ~filters.command(["start", "help", "stats", "count", "clear", "save"])
-    )
-    async def handle_channel_direct(_, message: Message):
-        if message.media_group_id:
-            try:
-                group = await message._client.get_media_group(message.chat.id, message.id)
-            except Exception:
-                return
-            first = min(group, key=lambda m: m.id)
-            if message.id != first.id:
-                return
-            messages = group
-        else:
-            messages = [message]
-
-        texts = [(m.caption or m.text or "") for m in messages]
-        need_clean = any(has_url(t) or MYANMAR_PATTERN.search(t) for t in texts)
-        if not need_clean:
-            return
-
-        for m in messages:
-            try:
-                await m.delete()
-            except Exception as e:
-                logger.error(f"delete: {e}")
-
-        for m in sorted(messages, key=lambda x: x.id):
-            cap = clean_text(m.caption) if m.caption else None
-            try:
-                db_chat = await resolve_channel(m._client)
-                await send_media(app, db_chat, m, cap or None)
-            except Exception as e:
-                logger.error(f"repost: {e}")
 
 
 buffer_status = {}
@@ -870,21 +731,6 @@ async def dm_router(_, message: Message):
         logger.info(f"dm cmd: /{cmd} arg={arg!r}")
 
         if cmd in ("start", "help"):
-            if arg:
-                keyword = arg.strip()
-                rec = find_best(store.all_movies(), keyword)
-                if rec and isinstance(rec, dict) and "multi" in rec:
-                    matches = rec["multi"]
-                    lines = [f"{m.get('num')}. {m.get('title')}" for m in matches[:50]]
-                    await message.reply_text(
-                        f"🔍 `{keyword}` Country ထဲမှာ **{len(matches)}** ခု တွေ့ပါတယ်:\n\n" + "\n".join(lines)
-                    )
-                    return
-                if rec:
-                    await send_rec_to_chat(message.chat.id, rec)
-                    return
-                await message.reply_text("⚠️ ဒီဇာတ်ကားကို ရှာမတွေ့ပါဘူး။")
-                return
             await message.reply_text(HELP_TEXT)
             return
 
@@ -1223,7 +1069,6 @@ async def admin_menu_cb(client: Client, cb: CallbackQuery):
             f"• BOT_TOKEN: `{'set (' + BOT_TOKEN[:8] + '...)' if BOT_TOKEN else 'MISSING'}`",
             f"• ALLOWED_USERS: `{ALLOWED_USERS}`",
             f"• FILTER_CHANNEL: `{FILTER_CHANNEL or 'MISSING'}`",
-            f"• GROUPS: `{GROUPS}`",
             f"• MongoDB: `{'ON' if store.mongo else 'JSON (filters.json)'}`",
             f"• TMDB: `{'set' if TMDB_API_KEY else 'no'}` / OMDB: `{'set' if OMDB_API_KEY else 'no'}`",
             f"• DB movies: `{store.count()}`",
@@ -1240,111 +1085,6 @@ async def admin_menu_cb(client: Client, cb: CallbackQuery):
             reply_markup=ADMIN_MENU,
         )
         return
-
-
-async def send_rec_to_chat(chat_id, rec):
-    try:
-        cid = int(rec.get("chat") or "")
-    except (TypeError, ValueError):
-        cid = None
-    if cid is None:
-        try:
-            cid = await resolve_channel(app)
-        except Exception as e:
-            logger.error(f"resolve channel: {e}")
-            return
-
-    if rec.get("poster_msg"):
-        try:
-            pm = await app.get_messages(cid, rec["poster_msg"])
-            if pm and pm.media:
-                await send_media(app, chat_id, pm)
-        except Exception as e:
-            logger.error(f"send poster: {e}")
-
-    if rec.get("synopsis_msg"):
-        try:
-            sm = await app.get_messages(cid, rec["synopsis_msg"])
-            if sm:
-                await app.send_message(chat_id, sm.text or "")
-        except Exception as e:
-            logger.error(f"send synopsis: {e}")
-
-    videos = rec.get("videos") or []
-    for mid in videos:
-        try:
-            vm = await app.get_messages(cid, mid)
-            if vm and vm.media:
-                await send_media(app, chat_id, vm)
-        except Exception as e:
-            logger.error(f"send video: {e}")
-
-
-@app.on_message(
-    filters.chat(GROUPS)
-    & (filters.text | filters.media)
-    & ~filters.command(["start", "help", "stats", "count"])
-)
-async def group_handler(_, message: Message):
-    is_admin = bool(message.from_user and (not ALLOWED_USERS or message.from_user.id in ALLOWED_USERS))
-
-    if not is_admin:
-        text = message.text or message.caption or ""
-        if has_url(text):
-            try:
-                await message.delete()
-            except Exception as e:
-                logger.error(f"link delete: {e}")
-            try:
-                await message.reply_text("⛔ Group ထဲမှာ links ပို့လို့မရပါဘူး!")
-            except Exception as e:
-                logger.error(f"warn send: {e}")
-            return
-
-    text = (message.text or "").strip()
-    if not text or len(text) > 100:
-        return
-
-    m = SEARCH_PREFIX.match(text)
-    if m and SEARCH_CHANNELS:
-        kw = m.group(1).strip()
-        if kw:
-            logger.info(f"channel search: {kw!r}")
-            results = await search_from_channels(app, kw, limit=4)
-            if not results:
-                await message.reply_text(f"🔍 `{kw}` ကို ချန်နယ်တွေထဲမှာ ရှာမတွေ့ပါဘူး။")
-                return
-            await message.reply_text(f"🔍 `{kw}` → channel ထဲက **{len(results)} ခု** တွေ့ပါတယ်:")
-            for cid, hit in results:
-                try:
-                    await forward_search_result(app, message.chat.id, cid, hit)
-                except Exception as e:
-                    logger.error(f"send hit: {e}")
-            return
-
-    movies = store.all_movies()
-    if not movies:
-        return
-
-    rec = find_best(movies, text)
-    if not rec:
-        return
-
-    if isinstance(rec, dict) and "multi" in rec:
-        matches = rec["multi"]
-        lines = [f"{m.get('num')}. {m.get('title')}" for m in matches[:50]]
-        await message.reply_text(
-            f"🔍 `{text}` Country ထဲမှာ **{len(matches)}** ခု တွေ့ပါတယ်:\n\n"
-            + "\n".join(lines)
-            + "\n\nဇာတ်ကားနာမည် ရိုက်ပြီး ယူနိုင်ပါတယ် (ဥပမာ `movie <နာမည်>`)"
-        )
-        return
-
-    try:
-        await send_rec_to_chat(message.chat.id, rec)
-    except Exception as e:
-        logger.error(f"group reply: {e}")
-        await message.reply_text("⚠️ movie ပို့ရာမှာ အမှားတစ်ခုဖြစ်သွားပါတယ်။")
 
 
 def run_web():
@@ -1422,8 +1162,8 @@ if __name__ == "__main__":
         asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
     if not (API_ID and API_HASH and BOT_TOKEN):
         raise SystemExit("API_ID / API_HASH / BOT_TOKEN env vars required")
-    if not FILTER_CHANNEL and not SEARCH_CHANNELS:
-        raise SystemExit("FILTER_CHANNEL or SEARCH_CHANNELS env var required")
+    if not FILTER_CHANNEL:
+        raise SystemExit("FILTER_CHANNEL env var required (target DB channel for saving)")
     threading.Thread(target=run_web, daemon=True).start()
     logger.info("Starting Movie Vault Bot...")
     loop = asyncio.get_event_loop()
