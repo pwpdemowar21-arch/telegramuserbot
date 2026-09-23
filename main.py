@@ -41,7 +41,7 @@ MONGODB_URI = os.environ.get("MONGODB_URI", "").strip()
 OMDB_API_KEY = os.environ.get("OMDB_API_KEY", "").strip()
 TMDB_API_KEY = os.environ.get("TMDB_API_KEY", "").strip()
 DATA_FILE = os.environ.get("DATA_FILE", "filters.json")
-BOT_VERSION = "v5"
+BOT_VERSION = "v6"
 
 URL_PATTERN = re.compile(r"(?:https?://|www\.|t\.me/)\S+", re.IGNORECASE)
 MYANMAR_PATTERN = re.compile(r"[\u1000-\u109F]")
@@ -664,15 +664,8 @@ async def dm_debug(rep):
             chan_line = f"• DB channel: `{chan_id}` ✅"
     except Exception as e:
         chan_line = f"• DB channel: ⚠️ {str(e)[:160]}"
-    chat_lines = []
-    try:
-        async for d in app.get_dialogs(limit=40):
-            ch = d.chat
-            t = getattr(ch, "title", "") or getattr(ch, "first_name", "") or getattr(ch, "username", "") or ""
-            chat_lines.append(f"{ch.id}: {t[:28]}")
-    except Exception as e:
-        chat_lines.append(f"get_dialogs error: {e}")
-    chats_txt = "\n".join(chat_lines) or "(none)"
+    chat_lines = ["(bots က chats စာရင်း မရနိုင်ဘူး — channel ID ရဖို့ channel post တစ်ခုကို bot ဆီ forward ပို့ပါ)"]
+    chats_txt = "\n".join(chat_lines)
     lines = [
         "🧪 **Debug info**",
         f"• Version: `{BOT_VERSION}`",
@@ -783,13 +776,19 @@ if FILTER_CHANNEL:
 
 buffer_status = {}
 _status_tasks = {}
+last_fwd = {}
 
 
-def buffer_status_text(pending):
+def buffer_status_text(pending, uid=None):
     total = len(pending)
     list_text, summary = pending_receipt(pending)
+    fwd_note = ""
+    if uid and uid in last_fwd:
+        fid, ftitle = last_fwd[uid]
+        fwd_note = f"🔗 Forward ရင်းမြစ်: `{fid}` ({ftitle})\n\n"
     return (
         f"📥 ဖိုင်များ လက်ခံပြီးပါပြီ — **{total} ခု**\n\n"
+        f"{fwd_note}"
         f"📦 {summary}\n\n"
         f"{list_text}\n\n"
         f"ဆက်ပို့ပါ — ပြီးရင် **/save** သို့မဟုတ် Admin Menu မှ Save နှိပ်ပါ"
@@ -807,7 +806,7 @@ def schedule_buffer_status(uid):
             msg = buffer_status.get(uid)
             if msg is None:
                 return
-            await msg.edit_text(buffer_status_text(pending))
+            await msg.edit_text(buffer_status_text(pending, uid))
         except Exception as e:
             logger.error(f"buffer status debounce: {e}")
         finally:
@@ -912,10 +911,17 @@ async def dm_router(_, message: Message):
     uid = message.from_user.id if message.from_user else None
     if not uid:
         return
+    fchat = getattr(message, "forward_from_chat", None)
+    if fchat is not None:
+        last_fwd[uid] = (
+            fchat.id,
+            (getattr(fchat, "title", "") or "")[:30],
+        )
+        logger.info(f"forward source: {fchat.id} {getattr(fchat, 'title', '')}")
     try:
         old = buffer_status.get(uid)
         if old is None:
-            sm = await message.reply_text(buffer_status_text(pending))
+            sm = await message.reply_text(buffer_status_text(pending, uid))
             buffer_status[uid] = sm
         else:
             schedule_buffer_status(uid)
