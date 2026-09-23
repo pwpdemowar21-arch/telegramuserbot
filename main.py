@@ -756,6 +756,7 @@ buffer_status = {}
 
 def pending_receipt(pending):
     lines = []
+    counts = {}
     icons = {
         "photo": "🖼️ Poster",
         "video": "🎬 Movie",
@@ -768,10 +769,12 @@ def pending_receipt(pending):
         m = p.get("msg")
         attr, _ = msg_media_file(m)
         icon = icons.get(attr, "📝 ဇာတ်ညွှန်း")
-        lines.append(f"{i:02}. {icon}")
+        counts[icon] = counts.get(icon, 0) + 1
+        lines.append(f"{i:02d}│{icon}")
     if len(lines) > 100:
-        lines = lines[:100] + ["... (နောက်ထပ် ဆက်ပါ)"]
-    return "\n".join(lines)
+        lines = lines[:100] + ["··· (နောက်ထပ် ဆက်ပါ)"]
+    summary = " ".join(f"{k} ×{v}" for k, v in counts.items())
+    return "\n".join(lines), summary or "📝 ဇာတ်ညွှန်း ×0"
 
 
 @app.on_message(filters.private)
@@ -837,10 +840,12 @@ async def dm_router(_, message: Message):
         return
     pending.append({"msg": message, "chat": str(message.chat.id), "msg_id": message.id})
     total = len(pending)
+    list_text, summary = pending_receipt(pending)
     status = (
-        f"📥 **{total} ခု** လက်ခံထားပါပြီ။\n\n"
-        f"{pending_receipt(pending)}\n\n"
-        f"ဆက်ပို့ပါ - ပြီးရင် **/save** သို့မဟုတ် Admin Menu မှ Save နှိပ်ပါ"
+        f"📥 ဖိုင်များ လက်ခံပြီးပါပြီ — **{total} ခု**\n\n"
+        f"📦 {summary}\n\n"
+        f"{list_text}\n\n"
+        f"ဆက်ပို့ပါ — ပြီးရင် **/save** သို့မဟုတ် Admin Menu မှ Save နှိပ်ပါ"
     )
     try:
         old = buffer_status.get(message.from_user.id) if message.from_user else None
