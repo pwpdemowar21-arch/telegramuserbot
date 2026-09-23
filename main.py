@@ -542,15 +542,14 @@ async def resolve_channel(client):
     if not ref:
         raise ValueError("FILTER_CHANNEL env var MISSING")
     s = str(ref).strip()
-    if s.lstrip("-").isdigit():
-        _resolved_channel = int(s)
-        return _resolved_channel
     try:
-        chat = await client.get_chat(ref)
+        chat = await client.get_chat(s)
     except Exception as e:
         raise ValueError(
-            f"FILTER_CHANNEL (`{ref}`) ကို Telegram မှာ ရှာမတွေ့ဘူး။ "
-            f"Channel ရဲ့ numerical ID **(-100..........)** ကို env မှာ ထည့်ပါ။ ({e})"
+            f"DB channel ကို မရပါဘူး — FILTER_CHANNEL (`{ref}`) ကို နှစ်ချက်စစ်ပါ:\n"
+            f"1) Bot ကို အဲ့ channel မှာ **Admin** ထည့်ထားလား\n"
+            f"2) ID မှန်လား (@getmyid_bot နဲ့ ထပ်စစ်ပါ)\n"
+            f"({e})"
         ) from e
     _resolved_channel = chat.id
     return chat.id
