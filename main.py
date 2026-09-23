@@ -34,6 +34,9 @@ ALLOWED_USERS = [
 ADMIN_FILTER = filters.user(ALLOWED_USERS) if ALLOWED_USERS else filters.all
 FILTER_CHANNEL = os.environ.get("FILTER_CHANNEL", "").strip()
 GROUPS = [g.strip() for g in os.environ.get("GROUPS", "").split(",") if g.strip()]
+SEARCH_CHANNELS = [
+    c.strip() for c in os.environ.get("SEARCH_CHANNELS", "").split(",") if c.strip()
+]
 MONGODB_URI = os.environ.get("MONGODB_URI", "").strip()
 OMDB_API_KEY = os.environ.get("OMDB_API_KEY", "").strip()
 TMDB_API_KEY = os.environ.get("TMDB_API_KEY", "").strip()
@@ -551,6 +554,58 @@ async def resolve_channel(client):
         ) from e
     _resolved_channel = chat.id
     return chat.id
+
+
+_search_chat_cache = {}
+
+
+async def resolve_search_chat(client, ref):
+    key = str(ref)
+    if key in _search_chat_cache:
+        return _search_chat_cache[key]
+    s = key.strip()
+    if s.lstrip("-").isdigit():
+        _search_chat_cache[key] = int(s)
+        return _search_chat_cache[key]
+    try:
+        chat = await client.get_chat(ref)
+        _search_chat_cache[key] = chat.id
+    except Exception as e:
+        logger.error(f"SEARCH_CHANNELS resolve {ref!r}: {e}")
+        _search_chat_cache[key] = None
+    return _search_chat_cache[key]
+
+
+async def search_from_channels(client, query, limit=4):
+    results = []
+    for ref in SEARCH_CHANNELS:
+        cid = await resolve_search_chat(client, ref)
+        if cid is None:
+            continue
+        try:
+            async for m in client.search_messages(cid, query, limit=limit):
+                if len(results) >= limit:
+                    break
+                if m.media_group_id or m.media or (m.text or "").strip():
+                    results.append((cid, m))
+        except Exception as e:
+            logger.error(f"search {ref} ({query}): {e}")
+        if len(results) >= limit:
+            break
+    return results
+
+
+async def forward_search_result(client, chat_id, cid, m):
+    try:
+        if m.media_group_id:
+            group = await client.get_media_group(cid, m.id)
+            ids = [x.id for x in group]
+            await client.copy_media_group(chat_id, cid, ids)
+        else:
+            await client.copy_message(chat_id, cid, m.id)
+    except Exception as e:
+        logger.error(f"forward search hit: {e}")
+        raise
 
 
 HELP_TEXT = (
@@ -1136,6 +1191,23 @@ async def group_handler(_, message: Message):
     text = (message.text or "").strip()
     if not text or len(text) > 100:
         return
+
+    m = SEARCH_PREFIX.match(text)
+    if m and SEARCH_CHANNELS:
+        kw = m.group(1).strip()
+        if kw:
+            logger.info(f"channel search: {kw!r}")
+            results = await search_from_channels(app, kw, limit=4)
+            if not results:
+                await message.reply_text(f"🔍 `{kw}` ကို ချန်နယ်တွေထဲမှာ ရှာမတွေ့ပါဘူး။")
+                return
+            await message.reply_text(f"🔍 `{kw}` → channel ထဲက **{len(results)} ခု** တွေ့ပါတယ်:")
+            for cid, hit in results:
+                try:
+                    await forward_search_result(app, message.chat.id, cid, hit)
+                except Exception as e:
+                    logger.error(f"send hit: {e}")
+            return
 
     movies = store.all_movies()
     if not movies:
