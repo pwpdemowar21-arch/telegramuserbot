@@ -39,10 +39,28 @@ OMDB_API_KEY = os.environ.get("OMDB_API_KEY", "").strip()
 TMDB_API_KEY = os.environ.get("TMDB_API_KEY", "").strip()
 DATA_FILE = os.environ.get("DATA_FILE", "filters.json")
 DB_PEER_HASH = os.environ.get("DB_PEER_HASH", "").strip()
-BOT_VERSION = "v13"
+BOT_VERSION = "v14"
 
 URL_PATTERN = re.compile(r"(?:https?://|www\.|t\.me/)\S+", re.IGNORECASE)
 MYANMAR_PATTERN = re.compile(r"[\u1000-\u109F]")
+EMOJI_PATTERN = re.compile(
+    "["
+    "\U0001F000-\U0001FFFF"
+    "\u2600-\u27BF"
+    "\u2300-\u23FF"
+    "\u2B00-\u2BFF"
+    "\uFE0F"
+    "\u200D"
+    "\u3030"
+    "\u303D"
+    "\u00A9"
+    "\u00AE"
+    "\u2122"
+    "\u2190-\u21FF"
+    "\U0001F1E6-\U0001F1FF"
+    "]",
+    re.UNICODE,
+)
 JUNK_PATTERNS = [
     r"auto\s*delete",
     r"auto.?gone",
@@ -171,6 +189,7 @@ def clean_text(text):
     if not text:
         return ""
     text = URL_PATTERN.sub(" ", text)
+    text = EMOJI_PATTERN.sub("", text)
     lines = []
     for line in text.splitlines():
         line = line.strip()
