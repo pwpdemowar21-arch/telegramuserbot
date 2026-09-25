@@ -237,6 +237,16 @@ def clean_save_caption(text):
     return cleaned.strip()
 
 
+def clean_movie_caption(text):
+    if not text:
+        return ""
+    text = EMOJI_PATTERN.sub("", text)
+    text = re.sub(r"[-–—]+", " ", text)
+    text = clean_save_caption(text)
+    text = re.sub(r"[ \t]+", " ", text)
+    return text.strip(" .-,")
+
+
 SCRIPT_COUNTRY = [
     (r"[\uAC00-\uD7AF]", "#korean"),
     (r"[\u0E00-\u0E7F]", "#thai"),
@@ -1145,6 +1155,7 @@ async def do_save(rep):
         first_num = None
         last_num = None
         last_title = ""
+        last_post_title = ""
 
         for i, entry in enumerate(entries, 1):
             try:
@@ -1192,6 +1203,7 @@ async def do_save(rep):
                     if rest:
                         cap_parts.append(rest)
                     post_caption = "\n".join(cap_parts)
+                    last_post_title = first or title
                 else:
                     country_tag = ""
                     post_caption = synopsis
@@ -1207,7 +1219,13 @@ async def do_save(rep):
 
                 video_msg_ids = []
                 for v in videos:
-                    video_cap = synopsis or None if not poster else None
+                    if poster:
+                        video_cap = None
+                    else:
+                        mc = clean_movie_caption(synopsis)
+                        if MYANMAR_PATTERN.search(mc) and last_post_title:
+                            mc = last_post_title
+                        video_cap = mc or None
                     vm = await send_media(app, db_chat, v, video_cap)
                     video_msg_ids.append(vm.id)
                     await pace()
