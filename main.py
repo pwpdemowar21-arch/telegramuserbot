@@ -1,4 +1,4 @@
-import asyncio
+﻿import asyncio
 import json
 import logging
 import os
@@ -219,6 +219,52 @@ def clean_text(text):
     return cleaned.strip()
 
 
+SEASON_EP_RE = re.compile(
+    r'\bS\d{1,3}[\s\-–]?E\s?\d{1,4}\b'
+    r'|\bS\s?\d{1,3}[\s\-–]?EP?\s?\d{1,4}\b'
+    r'|\bSeason\s*\d{1,3}(?:\s*(?:and|&|,)?\s*Episode\s*\d{1,4})?'
+    r'|\bEpisode\s*\d{1,4}\b',
+    re.I)
+
+
+def find_season_episode(text):
+    if not text:
+        return ""
+    m = SEASON_EP_RE.search(text)
+    if not m:
+        return ""
+    return re.sub(r'\s+', ' ', m.group(0)).strip()
+
+
+def extract_movie_name(text):
+    if not text:
+        return ""
+    se = find_season_episode(text)
+    m = re.search(r'[\w .\-()\'&,]+\.(?:mp4|mkv|avi|mov|wmv|flv|webm)', text, re.I)
+    if m:
+        name = m.group(0).strip()
+        name = re.sub(r'^copy of\s+', '', name, flags=re.I)
+        name = re.sub(r'^[^\w()\[\]]+', '', name)
+        name = re.sub(r'^\[[^\]]*\]\s*', '', name)
+        name = re.sub(r'^\d{1,3}\.\s*(?=[A-Za-z])', '', name)
+        paren = re.match(r'^\(([^)]*)\)\s*', name)
+        if paren and not find_season_episode(paren.group(1)):
+            name = re.sub(r'^\([^)]*\)\s*', '', name)
+        name = re.sub(r'\s{2,}', ' ', name).strip()
+        if se and not find_season_episode(name):
+            name = f"{se} {name}".strip()
+        return name
+    junk_re = re.compile(
+        r'filesize|duration|join|subscribe|vip|ads?\b|https?://|t\.me|'
+        r'quality|language|imdb|rated\b|directed|\bcast\b|release|channel', re.I)
+    label_re = re.compile(r'^(?:file\s*name|filename|title|name)\s*[:\-–]?\s*', re.I)
+    for raw_line in text.splitlines():
+        line = label_re.sub('', clean_text(raw_line)).strip()
+        if line and not junk_re.search(line):
+            if se and not find_season_episode(line):
+                line = f"{se} {line}".strip()
+            return line
+    return ""
 def clean_save_caption(text):
     if not text:
         return ""
@@ -240,6 +286,9 @@ def clean_save_caption(text):
 def clean_movie_caption(text):
     if not text:
         return ""
+    extracted = extract_movie_name(text)
+    if extracted:
+        text = extracted
     text = EMOJI_PATTERN.sub("", text)
     text = re.sub(r"[-–—]+", " ", text)
     text = clean_save_caption(text)
@@ -1222,7 +1271,10 @@ async def do_save(rep):
                     if poster:
                         video_cap = None
                     else:
-                        mc = clean_movie_caption(synopsis)
+                        vcap = videos[0].caption or synopsis
+                        mc = extract_movie_name(vcap) or clean_movie_caption(synopsis)
+                        if not mc:
+                            mc = clean_movie_caption(synopsis)
                         if MYANMAR_PATTERN.search(mc) and last_post_title:
                             mc = last_post_title
                         video_cap = mc or None
@@ -1483,3 +1535,5 @@ if __name__ == "__main__":
     logger.info("Starting Movie Vault Bot...")
     loop = asyncio.get_event_loop()
     loop.run_until_complete(bootstrap())
+
+
