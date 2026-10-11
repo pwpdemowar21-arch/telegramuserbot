@@ -45,7 +45,7 @@ DB_PEER_HASH = os.environ.get("DB_PEER_HASH", "").strip()
 DB_PEER_HASH_FILE = os.path.join(
     tempfile.gettempdir(), "db_peer_hash.txt"
 )
-BOT_VERSION = "v27"
+BOT_VERSION = "v30"
 
 URL_PATTERN = re.compile(r"(?:https?://|www\.|t\.me/)\S+", re.IGNORECASE)
 MYANMAR_PATTERN = re.compile(r"[\u1000-\u109F]")
@@ -809,6 +809,7 @@ HELP_TEXT = (
     "• /admin - Admin Menu (ခလုတ်တွေနဲ့ အလုပ်လုပ်လို့ရတယ်)\n"
     "• /clear - စာရင်းရှင်းပြီး အသစ်စတင်မယ်\n\n"
     "📊 /stats - သိမ်းထားတဲ့ movie အရေအတွက်\n"
+    "🔗 /sources - forward လုပ်ခဲ့တဲ့ ရင်းမြစ်များ (channel id + title)\n"
     "🧪 /debug - config စစ်ဆေးရန်\n"
     "🔑 /hash <access_hash> - DB channel access_hash ထည့်ရန်"
 )
@@ -829,6 +830,34 @@ async def dm_stats(rep):
         f"📊 သိမ်းထားတဲ့ movie ဦးရေ: **{cnt}**\n"
         f"⏳ pending (မသိမ်းရသေး): **{len(pending)}** post"
     )
+
+
+async def dm_sources(rep):
+    movies = store.all_movies()
+    rows = []
+    for m in movies:
+        src = m.get("fwd_src") or {}
+        if not src or not src.get("id"):
+            continue
+        num = m.get("num")
+        title = (m.get("title") or "Unknown")[:30]
+        rows.append(
+            f"• **{num}** - {title}\n"
+            f"   🔗 `{src.get('id')}` ({src.get('title') or '-'})"
+        )
+    if not rows:
+        await rep.reply_text(
+            "🔗 **Forward source** record မရှိသေးပါဘူး။\n\n"
+            "နောက်ကနေ forward လုပ်ပြီးပို့လာတဲ့ movie တွေကို /save လုပ်တိုင်း "
+            "forward လုပ်ခဲ့တဲ့ ရင်းမြစ် (channel id + title) ကို database ထဲမှာ သိမ်းပေးမယ်။ "
+            "ပြီးရင် /sources ရိုက်ပြီး ပြန်ကြည့်လို့ရပါတယ်။"
+        )
+        return
+    lines = ["🔗 **Forward Sources (သိမ်းပြီးသား):**", "", *rows[:20]]
+    if len(rows) > 20:
+        lines.append("")
+        lines.append(f"... စုစုပေါင်း **{len(rows)}** ခု (ဒါက အရင်ဆုံး 20 ခုပဲပြတယ်)")
+    await rep.reply_text("\n".join(lines))
 
 
 async def dm_debug(rep):
@@ -1026,6 +1055,9 @@ async def dm_router(_, message: Message):
         if cmd in ("stats", "count"):
             await dm_stats(message)
             return
+        if cmd == "sources":
+            await dm_sources(message)
+            return
         if cmd == "debug":
             await dm_debug(message)
             return
@@ -1075,38 +1107,40 @@ async def dm_router(_, message: Message):
     attr, _ = msg_media_file(message)
     uid = message.from_user.id if message.from_user else None
     fchat = getattr(message, "forward_from_chat", None)
-    if fchat is not None and uid:
+    fwd = None
+    if fchat is not None:
         fid = fchat.id
+        ftitle = (getattr(fchat, "title", "") or "")[:30]
         p_hash = None
-        try:
-            p = await app.storage.get_peer_by_id(fid)
-            p_hash = p[1]
-        except Exception:
-            p_hash = None
-        last_fwd[uid] = (
-            fid,
-            (getattr(fchat, "title", "") or "")[:30],
-            p_hash,
-        )
-        logger.info(f"forward source: {fid} {getattr(fchat, 'title', '')} hash={p_hash}")
+        if uid:
+            try:
+                p = await app.storage.get_peer_by_id(fid)
+                p_hash = p[1]
+            except Exception:
+                p_hash = None
+            last_fwd[uid] = (fid, ftitle, p_hash)
+            logger.info(f"forward source: {fid} {ftitle} hash={p_hash}")
+        fwd = {"id": str(fid), "title": ftitle, "hash": p_hash}
+    elif uid and uid in last_fwd:
+        fid, ftitle, ph = last_fwd[uid]
+        fwd = {"id": str(fid), "title": ftitle, "hash": ph}
 
     if not attr and not text:
-        if fchat is not None and uid:
+        if fwd is not None:
             try:
-                fid, ftitle, ph = last_fwd[uid]
-                if ph:
+                if fwd.get("hash"):
                     msg_txt = (
-                        f"🔗 Forward ရင်းမြစ်: `{fid}` ({ftitle})\n"
-                        f"🔑 DB_PEER_HASH: `{ph}`\n\n"
+                        f"🔗 Forward ရင်းမြစ်: `{fwd['id']}` ({fwd['title']})\n"
+                        f"🔑 DB_PEER_HASH: `{fwd['hash']}`\n\n"
                         "ဒီနံပါတ်ကို Render env **DB_PEER_HASH** ထဲထည့်ပြီး save လုပ်ပါ — နောက်ကစ /save အမြဲအလုပ်လုပ်မယ်"
                     )
                 else:
-                    msg_txt = f"🔗 Forward ရင်းမြစ်: `{fid}` ({ftitle})\n(hash မရသေးဘူး)"
+                    msg_txt = f"🔗 Forward ရင်းမြစ်: `{fwd['id']}` ({fwd['title']})\n(hash မရသေးဘူး)"
                 await message.reply_text(msg_txt)
             except Exception as e:
                 logger.error(f"fwd info reply: {e}")
         return
-    pending.append({"msg": message, "chat": str(message.chat.id), "msg_id": message.id})
+    pending.append({"msg": message, "chat": str(message.chat.id), "msg_id": message.id, "fwd": fwd})
     if not uid:
         return
     try:
@@ -1129,7 +1163,7 @@ def build_entries(msgs):
         attr, _ = msg_media_file(m)
         gid = getattr(m, "media_group_id", None)
         same_group = gid is not None and last_gid is not None and gid == last_gid
-        if attr in ("photo", "video", "document"):
+        if attr in ("photo", "video", "document", "audio", "voice", "animation"):
             if cur is None or not same_group:
                 if cur is not None:
                     entries.append(cur)
@@ -1193,6 +1227,11 @@ async def do_save(rep):
 
     try:
         entries = build_entries([p["msg"] for p in pending if p.get("msg")])
+        fwd_map = {}
+        for _p in pending:
+            _m = _p.get("msg")
+            if _m is not None:
+                fwd_map[_m.id] = _p.get("fwd")
         total_entries = len(entries)
         if not entries:
             await _status("📝 Post တွေ မရောက်သေးပါဘူး။")
@@ -1211,6 +1250,15 @@ async def do_save(rep):
                 poster = entry.get("poster")
                 videos = entry.get("videos") or []
                 texts = entry.get("texts") or []
+
+                src = None
+                if poster is not None:
+                    src = fwd_map.get(poster.id)
+                if src is None and videos:
+                    for v in videos:
+                        src = fwd_map.get(v.id)
+                        if src:
+                            break
 
                 raw_parts = []
                 if poster and (poster.caption or "").strip():
@@ -1292,6 +1340,7 @@ async def do_save(rep):
                         "poster_msg": poster_msg_id,
                         "synopsis_msg": None,
                         "videos": video_msg_ids,
+                        "fwd_src": src,
                         "ts": time.time(),
                     }
                     store.add_movie(rec)
