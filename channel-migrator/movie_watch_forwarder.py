@@ -1,0 +1,914 @@
+"""Movie watcher for @dsu73851_bot.
+
+Watches three source channels at 09:00, 17:00, 21:00 and 22:00 MMT
+(UTC+06:30). Every new movie is handed to @UwinzawnyuntBot in its DM and the
+bot publishes it to its own channels. This module never posts to a channel
+directly.
+
+Publish flow (copied from movie-reposter, which is proven working):
+
+    /cancel -> /newpost -> poster photo -> caption/synopsis -> a
+            -> video file(s) -> a -> wait for bot confirmation
+
+Only forwardable posts are used. A clear photo from the post is the poster;
+video thumbnails are never used as posters. Series are skipped. Before
+posting, a movie is checked read-only against the target channel, the bot DM
+and Saved Messages. Posted movies are recorded in Saved Messages.
+
+Credentials come from the environment only. No key, hash or session is
+hardcoded or printed.
+"""
+
+import argparse
+import asyncio
+import difflib
+import json
+import os
+import re
+import sys
+import time
+from datetime import datetime, timedelta, timezone
+from urllib.parse import quote_plus
+
+import requests
+from bs4 import BeautifulSoup
+from telethon import TelegramClient
+from telethon.errors import FloodWaitError, RPCError
+from telethon.sessions import StringSession
+from telethon.tl.types import MessageService
+
+sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+MMT = timezone(timedelta(hours=6, minutes=30), name="MMT")
+RUN_HOURS = (9, 17, 21, 22)
+
+SOURCES = [
+    s.strip()
+    for s in os.environ.get(
+        "WATCH_SOURCES", "@kcsyoteshin001,@mwmainchannel007,@HomieTVkmovies9"
+    ).split(",")
+    if s.strip()
+]
+TARGET_BOT = os.environ.get("TARGET_BOT", "@UwinzawnyuntBot")
+TARGET_CHANNEL = os.environ.get("TARGET_CHANNEL", "@wznmoviescollector")
+SAVED_CHAT = os.environ.get("SAVED_CHAT", "me")
+
+STATE_FILE = os.environ.get("STATE_FILE", os.path.join(HERE, "movie_watch_state.json"))
+LOG_FILE = os.path.join(HERE, "movie_watch_forwarder.log")
+
+SCAN_LIMIT = int(os.environ.get("SCAN_LIMIT", "200"))
+TARGET_SCAN_LIMIT = int(os.environ.get("TARGET_SCAN_LIMIT", "1200"))
+DM_SCAN_LIMIT = int(os.environ.get("DM_SCAN_LIMIT", "400"))
+SAVED_SCAN_LIMIT = int(os.environ.get("SAVED_SCAN_LIMIT", "200"))
+INVITE_SCAN_LIMIT = int(os.environ.get("INVITE_SCAN_LIMIT", "30"))
+DELAY = float(os.environ.get("DELAY", "2.0"))
+CONFIRM_TIMEOUT = float(os.environ.get("CONFIRM_TIMEOUT", "420"))
+MAX_SEEN_KEYS = int(os.environ.get("MAX_SEEN_KEYS", "3000"))
+TMDB_API_KEY = os.environ.get("TMDB_API_KEY", "").strip()
+
+
+def log(msg: str) -> None:
+    line = "[" + datetime.now(MMT).strftime("%Y-%m-%d %H:%M:%S MMT] ") + msg
+    print(line, flush=True)
+    try:
+        with open(LOG_FILE, "a", encoding="utf-8") as fh:
+            fh.write(line + "\n")
+    except Exception:
+        pass
+
+
+def safe_err(exc: BaseException) -> str:
+    text = re.sub(r"https?://\S+", "[url]", str(exc))
+    text = re.sub(r"[A-Za-z0-9_+/-]{40,}", "[redacted]", text)
+    return type(exc).__name__ + ": " + text[:140]
+
+
+async def retry(coro_factory, times: int = 5):
+    """Retry with FloodWait support, copied from movie-reposter."""
+    for n in range(times):
+        try:
+            return await coro_factory()
+        except FloodWaitError as exc:
+            wait = int(exc.seconds) + 3
+            log("FloodWait " + str(wait) + "s — စောင့်ပါမယ်")
+            await asyncio.sleep(wait)
+        except RPCError as exc:
+            if n == times - 1:
+                raise
+            await asyncio.sleep(3 + n * 3)
+    raise RuntimeError("retry exhausted")
+
+
+# ---------------------------------------------------------------------------
+# Text / media helpers
+# ---------------------------------------------------------------------------
+
+LINK_RE = re.compile(r"t\.me/c/(\d+)/(\d+)")
+USER_LINK_RE = re.compile(r"t\.me/([A-Za-z0-9_]+)/(\d+)")
+INVITE_RE = re.compile(r"https?://t\.me/\+([A-Za-z0-9_-]+)")
+DEEP_LINK_RE = re.compile(r"https?://t\.me/UwinzawnyuntBot\?start=[A-Za-z0-9_-]+", re.I)
+WEB_MOVIE_RE = re.compile(r"homietv\.com/movie/([A-Za-z0-9-]+)", re.I)
+
+MOVIE_MARKERS = (
+    "ဇာတ်ကားကြည့်ရှု့ရန်",
+    "ဇာတ်ကားကြည့်ရှုရန်",
+    "ဇာတ်ကားကြည့်ရန်",
+    "ကြည့်ရှု့ရန်လင့်",
+    "ကြည့်ရှုရန်လင့်",
+    "ကြည့်ရန် လင့်",
+    "movie link",
+)
+
+SERIES_PATTERNS = (
+    r"\bseries\b",
+    r"\bseason\s*\d+",
+    r"\bs\d{1,2}\b",
+    r"\bep(?:isode)?\.?\s*\d+",
+    r"အပိုင်း\s*\d+",
+    r"ပိုင်း\s*\d+",
+    r"ဆီရီးဇ်",
+    r"^\s*တွဲ\s*\d+",
+)
+
+
+def norm_title(text: str) -> str:
+    lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
+    if not lines:
+        return ""
+    first = re.sub(r"^[^\w\u1000-\u109F]+", "", lines[0], flags=re.UNICODE)
+    first = re.sub(r"https?://\S+", " ", first)
+    first = re.sub(r"[^\w\u1000-\u109F]+", " ", first, flags=re.UNICODE)
+    return re.sub(r"\s+", " ", first).strip().lower()
+
+
+def similar(a: str, b: str) -> bool:
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    return difflib.SequenceMatcher(None, a, b).ratio() >= 0.82
+
+
+def find_movie_link(caption: str):
+    found = LINK_RE.findall(caption or "")
+    if not found:
+        return None
+    cid, mid = found[-1]
+    return int("-100" + cid), int(mid)
+
+
+def find_invite_link(caption: str):
+    match = INVITE_RE.search(caption or "")
+    if not match:
+        return None
+    return "https://t.me/+" + match.group(1)
+
+
+def telegram_link(entity, msg_id: int) -> str:
+    username = getattr(entity, "username", "") if entity else ""
+    if username:
+        return f"https://t.me/{username}/{msg_id}"
+    raw = abs(int(getattr(entity, "id", 0) or 0))
+    text = str(raw)
+    if text.startswith("100") and len(text) > 3:
+        return f"https://t.me/c/{text[3:]}/{msg_id}"
+    return f"https://t.me/c/{text}/{msg_id}"
+
+
+def is_forwardable(msg) -> bool:
+    if getattr(msg, "noforwards", False):
+        return False
+    chat = getattr(msg, "chat", None)
+    if chat is not None and getattr(chat, "noforwards", False):
+        return False
+    return True
+
+
+def is_video_msg(msg) -> bool:
+    if not msg or isinstance(msg, MessageService):
+        return False
+    if getattr(msg, "video", None):
+        return True
+    doc = getattr(msg, "document", None)
+    if doc is None:
+        return False
+    mime = str(getattr(doc, "mime_type", "") or getattr(doc, "mime", "") or "")
+    return mime.startswith("video/")
+
+
+def movie_messages(messages):
+    return [m for m in messages if is_video_msg(m)]
+
+
+def photo_score(msg) -> int:
+    photo = getattr(msg, "photo", None)
+    if photo is None:
+        return 0
+    best = 0
+    for size in getattr(photo, "sizes", []) or []:
+        area = int(getattr(size, "w", 0) or 0) * int(getattr(size, "h", 0) or 0)
+        best = max(best, area, int(getattr(size, "size", 0) or 0))
+    return best
+
+
+def best_photo(messages):
+    photos = [m for m in messages if getattr(m, "photo", None) is not None]
+    return max(photos, key=photo_score) if photos else None
+
+
+def file_sig(msg) -> str:
+    """Stable per-file signature (Telethon Document/Photo identity)."""
+    for attr in ("video", "document", "photo"):
+        media = getattr(msg, attr, None)
+        if media is None:
+            continue
+        fid = int(getattr(media, "id", 0) or 0)
+        if fid:
+            return str(fid) + ":" + str(getattr(media, "access_hash", 0) or 0)
+    return ""
+
+
+def has_movie_marker(caption: str) -> bool:
+    low = (caption or "").lower()
+    return any(marker in low for marker in MOVIE_MARKERS)
+
+
+def is_series(title: str) -> bool:
+    return any(re.search(pattern, title or "", re.I) for pattern in SERIES_PATTERNS)
+
+
+def slug_title(slug: str) -> str:
+    text = re.sub(r"[-_]+", " ", slug or "").strip()
+    text = re.sub(r"\b[A-Za-z0-9]{6,8}$", "", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def caption_title(caption: str) -> str:
+    web = WEB_MOVIE_RE.search(caption or "")
+    slug = slug_title(web.group(1)) if web else ""
+    lines = [ln.strip() for ln in (caption or "").splitlines() if ln.strip()]
+    skip_prefixes = (
+        "web »", "web»", "tele »", "tele»", "http://", "https://",
+        "https://t.me/", "join", "အညွှန်း", "📝",
+    )
+    candidates = []
+    for line in lines:
+        low = line.lower()
+        if low.startswith(skip_prefixes):
+            continue
+        if "t.me/" in low and len(line) < 140:
+            continue
+        candidates.append(line)
+    if slug and (not candidates or "homietv.com" in candidates[0].lower()):
+        return slug
+    return candidates[0] if candidates else slug
+
+
+def clean_synopsis(text: str, title: str = "") -> str:
+    """Keep Burmese synopsis lines; drop links, title echo and separator junk."""
+    lines = []
+    tkey = norm_title(title)
+    for raw in (text or "").splitlines():
+        line = raw.strip()
+        if len(line) < 20:
+            continue
+        low = line.lower()
+        if any(x in low for x in ("http", "t.me/", "@", "imdb", "rotten tomatoes",
+                                  "rating", "subscribe", "join channel")):
+            continue
+        if tkey and norm_title(line) == tkey:
+            continue
+        if set(line) <= set("=-_~*#• 0123456789။..!!"):
+            continue
+        lines.append(line)
+    return "\n".join(lines[:6])[:1200].strip()
+
+
+# ---------------------------------------------------------------------------
+# Local state
+# ---------------------------------------------------------------------------
+
+class State:
+    def __init__(self, path):
+        self.path = path
+        self.data = {"last_ids": {}, "seen_keys": []}
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                loaded = json.load(fh)
+            if isinstance(loaded, dict):
+                self.data.update(loaded)
+        except Exception:
+            pass
+        if not isinstance(self.data.get("last_ids"), dict):
+            self.data["last_ids"] = {}
+        if not isinstance(self.data.get("seen_keys"), list):
+            self.data["seen_keys"] = []
+
+    def last_id(self, key: str) -> int:
+        try:
+            return int(self.data["last_ids"].get(key, 0))
+        except (TypeError, ValueError):
+            return 0
+
+    def set_last_id(self, key: str, msg_id: int) -> None:
+        if msg_id > self.last_id(key):
+            self.data["last_ids"][key] = int(msg_id)
+
+    def seen(self, key: str) -> bool:
+        return bool(key) and key in self.data["seen_keys"]
+
+    def mark(self, keys) -> None:
+        for key in keys:
+            if key and key not in self.data["seen_keys"]:
+                self.data["seen_keys"].append(key)
+        self.data["seen_keys"] = self.data["seen_keys"][-MAX_SEEN_KEYS:]
+
+    def save(self) -> None:
+        tmp = self.path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(self.data, fh, ensure_ascii=False, indent=2)
+        os.replace(tmp, self.path)
+
+
+# ---------------------------------------------------------------------------
+# Source grouping
+# ---------------------------------------------------------------------------
+
+async def collect_groups(client, entity, last_id: int):
+    groups = []
+    by_group = {}
+    async for msg in client.iter_messages(entity, min_id=last_id, limit=SCAN_LIMIT):
+        if isinstance(msg, MessageService):
+            continue
+        gid = getattr(msg, "grouped_id", None)
+        if gid:
+            if gid not in by_group:
+                by_group[gid] = []
+                groups.append(by_group[gid])
+            by_group[gid].append(msg)
+        else:
+            groups.append([msg])
+    return groups
+
+
+def group_title(group) -> str:
+    caption = next(
+        (m.message for m in group if getattr(m, "message", "") and m.message.strip()),
+        "",
+    )
+    return norm_title(caption_title(caption))
+
+
+def combine_photo_video_groups(groups):
+    """Join standalone photo posts with the matching video post after them."""
+    groups = sorted(groups, key=lambda g: max((m.id for m in g), default=0))
+    merged = []
+    pending = {}
+    used = set()
+    for i, group in enumerate(groups):
+        if i in used:
+            continue
+        videos = movie_messages(group)
+        photo = best_photo(group)
+        if photo and not videos:
+            key = group_title(group)
+            for j in range(i + 1, min(len(groups), i + 7)):
+                candidate = groups[j]
+                if j in used or not movie_messages(candidate) or best_photo(candidate):
+                    continue
+                if key and key == group_title(candidate):
+                    pending[j] = group
+                    used.add(i)
+                    break
+            else:
+                merged.append(group)
+            continue
+        if videos and not photo:
+            poster_group = pending.get(i)
+            if poster_group is None:
+                key = group_title(group)
+                for j in range(i - 1, max(-1, i - 7), -1):
+                    if j in used or j in pending:
+                        continue
+                    candidate = groups[j]
+                    if not best_photo(candidate) or movie_messages(candidate):
+                        continue
+                    if key and key == group_title(candidate):
+                        poster_group = candidate
+                        used.add(j)
+                        break
+            merged.append((poster_group + group) if poster_group else group)
+            continue
+        merged.append(group)
+    return merged
+
+
+async def group_messages(client, source, last_id: int):
+    return combine_photo_video_groups(
+        await collect_groups(client, source, last_id)
+    )
+
+
+async def find_movie_group_in_channel(client, entity, limit: int = 30):
+    groups = combine_photo_video_groups(
+        await collect_groups(client, entity, 0)
+    )
+    for group in groups:
+        if not movie_messages(group) or best_photo(group) is None:
+            continue
+        if not all(is_forwardable(m) for m in group):
+            continue
+        return group
+    return None
+
+
+async def build_item(client, label: str, source_entity, group):
+    caption = next(
+        (m.message for m in group if getattr(m, "message", "") and m.message.strip()),
+        "",
+    )
+    display = caption_title(caption).strip()
+    title_key = norm_title(display) or norm_title(caption)
+    if not title_key:
+        return None, "no title"
+    if is_series(display):
+        return None, "series — @UwinzawnyuntBot ဆီ မပို့ဘူး"
+
+    post_entity = source_entity
+    post_messages = group
+    poster_entity = source_entity
+
+    direct_videos = movie_messages(group)
+    tme_link = find_movie_link(caption)
+    invite = find_invite_link(caption)
+    marker = has_movie_marker(caption)
+
+    if tme_link and ("mwmain" in label.lower() or marker or not direct_videos):
+        channel_id, msg_id = tme_link
+        try:
+            fetched = await client.get_messages(channel_id, ids=[msg_id])
+        except Exception as exc:
+            return None, "link read failed: " + safe_err(exc)
+        post_messages = [
+            m for m in (fetched or []) if m and not isinstance(m, MessageService)
+        ]
+        if not post_messages:
+            return None, "link post မရပါ"
+        try:
+            post_entity = await client.get_entity(channel_id)
+        except Exception:
+            post_entity = channel_id
+    elif invite and (marker or not direct_videos):
+        try:
+            post_entity = await client.get_entity(invite)
+            found = await find_movie_group_in_channel(
+                client, post_entity, INVITE_SCAN_LIMIT
+            )
+        except Exception as exc:
+            return None, "invite read failed: " + safe_err(exc)
+        if not found:
+            return None, "invite ထဲမှာ ဇာတ်ကား မတွေ့ဘူး"
+        post_messages = found
+    elif "mwmain" in label.lower():
+        return None, "no movie link"
+
+    videos = movie_messages(post_messages)
+    if not videos:
+        return None, "no movie file"
+    if not all(is_forwardable(m) for m in post_messages):
+        return None, "forwarding disabled"
+
+    poster = best_photo(post_messages) or best_photo(group)
+    if poster is None:
+        return None, "no clear photo"
+
+    watch_id = max(m.id for m in group)
+    post_id = max(m.id for m in post_messages)
+    synopsis = clean_synopsis(caption, display)
+    return {
+        "label": label,
+        "title": display[:4000],
+        "synopsis": synopsis,
+        "title_key": title_key,
+        "watch_link": telegram_link(source_entity, watch_id),
+        "post_link": telegram_link(post_entity, post_id),
+        "post_entity": post_entity,
+        "poster_entity": poster_entity,
+        "poster_id": poster.id,
+        "video_ids": [m.id for m in videos],
+        "sigs": [s for m in post_messages if (s := file_sig(m))],
+        "last_id": watch_id,
+    }, ""
+
+
+# ---------------------------------------------------------------------------
+# Read-only duplicate checks
+# ---------------------------------------------------------------------------
+
+async def target_has_movie(client, title_key: str, sigs) -> bool:
+    if not TARGET_CHANNEL:
+        return False
+    async for msg in client.iter_messages(TARGET_CHANNEL, limit=TARGET_SCAN_LIMIT):
+        key = norm_title(getattr(msg, "message", ""))
+        if key and (key == title_key or similar(key, title_key)):
+            return True
+        sig = file_sig(msg)
+        if sig and sig in sigs:
+            return True
+    return False
+
+
+async def bot_dm_has_movie(client, bot, title_key: str, sigs) -> bool:
+    """Detect movies already posted in earlier bot flows (manual or scripted)."""
+    try:
+        msgs = await client.get_messages(bot, limit=DM_SCAN_LIMIT)
+    except Exception as exc:
+        log("bot DM duplicate scan failed: " + safe_err(exc))
+        return False
+    for msg in msgs or []:
+        if not msg:
+            continue
+        sig = file_sig(msg)
+        if sig and sig in sigs:
+            return True
+        key = norm_title(getattr(msg, "message", ""))
+        if key and similar(key, title_key):
+            return True
+    return False
+
+
+async def saved_movie_titles(client, limit: int = SAVED_SCAN_LIMIT) -> set:
+    titles = set()
+    try:
+        msgs = await client.get_messages(SAVED_CHAT, limit=limit)
+    except Exception as exc:
+        log("Saved Messages duplicate scan failed: " + safe_err(exc))
+        return titles
+    for msg in msgs or []:
+        text = getattr(msg, "message", "") or ""
+        if "KOWIN Movie Watcher" not in text:
+            continue
+        for line in text.splitlines():
+            if line.strip().startswith("ဇာတ်ကား:"):
+                key = norm_title(line.split(":", 1)[1].strip())
+                if key:
+                    titles.add(key)
+                break
+    return titles
+
+
+# ---------------------------------------------------------------------------
+# Synopsis fallback (movie-reposter code)
+# ---------------------------------------------------------------------------
+
+async def homietv_lookup(title: str) -> str:
+    if not title:
+        return ""
+    urls = [
+        "https://www.homietv.com/?s=" + quote_plus(title),
+        "https://homietv.com/?s=" + quote_plus(title),
+    ]
+    for url in urls:
+        try:
+            res = await asyncio.to_thread(
+                requests.get, url, timeout=15,
+                headers={"User-Agent": "Mozilla/5.0"},
+            )
+            if res.status_code != 200 or len(res.text) < 500:
+                continue
+            soup = BeautifulSoup(res.text, "html.parser")
+            node = (soup.select_one("div.entry-content")
+                    or soup.select_one("article")
+                    or soup.select_one("div.post-content"))
+            chunks = []
+            if node:
+                chunks = [p.get_text(" ", strip=True) for p in node.find_all("p")]
+            meta = soup.find("meta", attrs={"name": "description"})
+            if meta and meta.get("content"):
+                chunks.append(meta["content"])
+            good = [c for c in chunks if len(c) >= 60]
+            if good:
+                return clean_synopsis(max(good, key=len), title)
+        except Exception as exc:
+            log("HomieTV lookup skipped: " + safe_err(exc))
+    return ""
+
+
+async def tmdb_lookup(title: str) -> str:
+    if not TMDB_API_KEY or not title:
+        return ""
+    variants = []
+    no_year = re.sub(
+        r"\s*\(\s*(?:19|20)\d{2}\s*\)\s*$|\s+(?:19|20)\d{2}\s*$", "", title
+    ).strip()
+    for value in (title, no_year, re.sub(r"[^\x00-\x7F]+", " ", no_year)):
+        value = " ".join((value or "").split())
+        if value and value not in variants:
+            variants.append(value)
+    bearer = TMDB_API_KEY.startswith("eyJ")
+    url = "https://api.themoviedb.org/3/search/movie"
+    try:
+        for query in variants:
+            params = {"query": query}
+            headers = {}
+            if bearer:
+                headers["Authorization"] = "Bearer " + TMDB_API_KEY
+            else:
+                params["api_key"] = TMDB_API_KEY
+            res = await asyncio.to_thread(
+                requests.get, url, params=params, timeout=20, headers=headers
+            )
+            if res.status_code != 200:
+                continue
+            results = (res.json() or {}).get("results") or []
+            if not results:
+                continue
+            overview = str(results[0].get("overview") or "").strip()
+            mid = results[0].get("id")
+            if len(overview) < 40 and mid:
+                detail = "https://api.themoviedb.org/3/movie/%s" % mid
+                dparams = {} if bearer else {"api_key": TMDB_API_KEY}
+                dres = await asyncio.to_thread(
+                    requests.get, detail, params=dparams, timeout=20, headers=headers
+                )
+                if dres.status_code == 200:
+                    overview = str((dres.json() or {}).get("overview") or "")
+            if len(overview) >= 40:
+                return clean_synopsis(overview, title)
+    except Exception as exc:
+        log("TMDB lookup skipped: " + safe_err(exc))
+    return ""
+
+
+async def resolve_synopsis(client, title: str, source_synopsis: str):
+    syn = clean_synopsis(source_synopsis, title)
+    if len(syn) >= 40:
+        return syn, "source"
+    log("ဇာတ်ညွှန်း ရင်းမြစ်မှာ မရှိသေး — fallback ရှာပါမယ်")
+    for label, lookup in (("HomieTV", homietv_lookup), ("TMDB", tmdb_lookup)):
+        try:
+            found = await lookup(title)
+        except Exception as exc:
+            log(label + " lookup error: " + safe_err(exc))
+            found = ""
+        if len(found) >= 40:
+            return found, label
+    return "", "none"
+
+
+# ---------------------------------------------------------------------------
+# Publish through @UwinzawnyuntBot
+# ---------------------------------------------------------------------------
+
+async def wait_confirm(client, bot, before: int):
+    """Wait for the bot's 'ဖန်တီးပြီးပါပြီ' DM. Returns (ok, link, reply)."""
+    deadline = asyncio.get_running_loop().time() + max(0.0, CONFIRM_TIMEOUT)
+    link = ""
+    while True:
+        try:
+            got = await client.get_messages(bot, min_id=before, limit=40)
+        except Exception as exc:
+            log("bot အကြောင်းပြန် စစ်လို့မရပါ: " + safe_err(exc))
+            return False, link, "reply read failed"
+        for msg in got or []:
+            if not msg or getattr(msg, "out", False) or msg.id <= before:
+                continue
+            text = getattr(msg, "message", "") or ""
+            found = DEEP_LINK_RE.search(text)
+            if found:
+                link = found.group(0)
+            if "ဖန်တီးပြီးပါပြီ" in text:
+                return True, link, text.replace("\n", " ")[:160]
+            if "မအောင်မြင်" in text or "ချန်နယ်ထဲ မတင်နိုင်" in text:
+                return False, link, text.replace("\n", " ")[:160]
+        if asyncio.get_running_loop().time() >= deadline:
+            return False, link, "confirm timeout"
+        await asyncio.sleep(5)
+
+
+async def record_saved(client, item, published_link: str, when: datetime) -> None:
+    lines = [
+        "📌 KOWIN Movie Watcher",
+        "အချိန်: " + when.strftime("%Y-%m-%d %H:%M:%S MMT"),
+        "ဇာတ်ကား: " + item["title"][:160],
+        "စောင့်ကြည့်ချန်နယ်: " + item["label"],
+        "ရင်းမြစ်လင့်: " + item["watch_link"],
+        "ဇာတ်ကားလင့်: " + item["post_link"],
+        "ချန်နယ်လင့်: " + (published_link or "bot က လင့်မပြန်သေးဘူး"),
+        "Bot: @" + str(TARGET_BOT).lstrip("@") + " (/newpost flow)",
+    ]
+    try:
+        await client.send_message(SAVED_CHAT, "\n".join(lines))
+        log("Saved Messages မှာ မှတ်ပြီး")
+    except Exception as exc:
+        log("Saved Messages မရေးနိုင်ပါ: " + safe_err(exc))
+
+
+async def publish_item(client, bot, item):
+    """Returns (ok, published_link, reply). Uses the proven movie-reposter order."""
+    try:
+        latest = await client.get_messages(bot, limit=1)
+        before = latest[0].id if latest else 0
+
+        synopsis, source = await resolve_synopsis(
+            client, item["title"], item.get("synopsis", "")
+        )
+        caption = item["title"]
+        if synopsis:
+            caption = caption + "\n" + synopsis[:1500]
+            log("ဇာတ်ညွှန်း ရပါတယ်: " + source)
+
+        poster_entity = item.get("poster_entity", item["post_entity"])
+        await retry(lambda: client.send_message(bot, "/cancel"))
+        await asyncio.sleep(1.5)
+        await retry(lambda: client.send_message(bot, "/newpost"))
+        await asyncio.sleep(2)
+        if not item.get("poster_id"):
+            return False, "", "no poster photo"
+        await retry(
+            lambda: client.forward_messages(bot, [item["poster_id"]],
+                                            from_peer=poster_entity)
+        )
+        await asyncio.sleep(1.3)
+        await retry(lambda: client.send_message(bot, caption[:4000]))
+        await asyncio.sleep(1)
+        await retry(lambda: client.send_message(bot, "a"))
+        await asyncio.sleep(1.8)
+        for vid in item["video_ids"]:
+            await retry(
+                lambda v=vid: client.forward_messages(bot, [v],
+                                                      from_peer=item["post_entity"])
+            )
+            await asyncio.sleep(1.3)
+        await retry(lambda: client.send_message(bot, "a"))
+        ok, link, reply = await wait_confirm(client, bot, before)
+        return ok, link, reply
+    except Exception as exc:
+        log("bot flow failed: " + safe_err(exc))
+        return False, "", safe_err(exc)
+
+
+# ---------------------------------------------------------------------------
+# Main scan
+# ---------------------------------------------------------------------------
+
+async def scan_once(client, state: State, dry_run: bool) -> None:
+    bot = await client.get_entity(TARGET_BOT)
+    log("target bot: @" + str(getattr(bot, "username", TARGET_BOT)))
+
+    try:
+        await client.get_entity(TARGET_CHANNEL)
+        log("duplicate check (read-only): @" + str(TARGET_CHANNEL).lstrip("@"))
+    except Exception as exc:
+        log("target channel စစ်လို့မရပါ — မတင်တော့ဘူး: " + safe_err(exc))
+        return
+
+    saved_titles = await saved_movie_titles(client)
+
+    for raw in SOURCES:
+        label = raw
+        try:
+            source = await client.get_entity(raw)
+        except Exception as exc:
+            log(f"{label}: source ဖွင့်လို့မရပါ — " + safe_err(exc))
+            continue
+
+        title = getattr(source, "title", label)
+        key = str(getattr(source, "id", raw))
+        last_id = state.last_id(key)
+        log(f"== {title}: scan id > {last_id}")
+
+        groups = await group_messages(client, source, last_id)
+        if not groups:
+            log("   အသစ်မရှိပါ")
+            continue
+
+        for group in groups:
+            item, reason = await build_item(client, label, source, group)
+            gid = max(m.id for m in group)
+            keys = set()
+            if item:
+                keys.add(item["title_key"])
+                keys.update(item["sigs"])
+
+            if not item:
+                log(f"   SKIP {gid}: {reason}")
+                if not dry_run:
+                    state.set_last_id(key, gid)
+                    skipped_cap = next(
+                        (m.message for m in group if getattr(m, "message", "")), ""
+                    )
+                    state.mark([norm_title(caption_title(skipped_cap))])
+                continue
+
+            if state.seen(item["title_key"]) or any(state.seen(s) for s in item["sigs"]):
+                log(f"   SKIP {gid}: local state မှာ ပြီးပြီး")
+                if not dry_run:
+                    state.set_last_id(key, gid)
+                    state.mark(keys)
+                continue
+
+            if item["title_key"] in saved_titles:
+                log(f"   SKIP {gid}: Saved Messages မှာ ပို့ပြီးသား")
+                if not dry_run:
+                    state.set_last_id(key, gid)
+                    state.mark(keys)
+                continue
+
+            try:
+                if await target_has_movie(client, item["title_key"], item["sigs"]):
+                    log(f"   SKIP {gid}: ချန်နယ်မှာ တင်ထားပီးသား")
+                    if not dry_run:
+                        state.set_last_id(key, gid)
+                        state.mark(keys)
+                    continue
+                if await bot_dm_has_movie(client, bot, item["title_key"], item["sigs"]):
+                    log(f"   SKIP {gid}: bot DM မှာ ပို့ပြီးသား")
+                    if not dry_run:
+                        state.set_last_id(key, gid)
+                        state.mark(keys)
+                    continue
+            except Exception as exc:
+                log(f"   SKIP {gid}: duplicate စစ်ရင် error — " + safe_err(exc))
+                continue
+
+            log(f"   FOUND {gid}: {item['title_key'][:60]} | videos={len(item['video_ids'])}")
+            if dry_run:
+                log("   DRY-RUN — ဘာမှ မပို့ပါ")
+                continue
+
+            ok, published, reply = await publish_item(client, bot, item)
+            if ok:
+                await record_saved(client, item, published, datetime.now(MMT))
+                state.set_last_id(key, gid)
+                state.mark(keys)
+                state.save()
+                saved_titles.add(item["title_key"])
+                log(f"   SENT {gid} | link=" + (published or reply[:80]))
+            else:
+                log(f"   NOT SENT {gid} — last_id ကို မရွှေ့ဘူး၊ နောက်တစ်ခေါက် ပြန်လုပ်မယ်")
+
+        if not dry_run:
+            state.save()
+
+    log(" scan finished")
+
+
+def seconds_to_next_slot(now=None):
+    now = now or datetime.now(MMT)
+    slots = [now.replace(hour=h, minute=0, second=0, microsecond=0) for h in RUN_HOURS]
+    future = [s for s in slots if s > now]
+    nxt = min(future) if future else slots[0] + timedelta(days=1)
+    return max(0, (nxt - now).total_seconds()), nxt
+
+
+async def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--now", action="store_true", help="run one scan immediately")
+    ap.add_argument("--dry-run", action="store_true", help="decide only, send nothing")
+    args = ap.parse_args()
+
+    api_id = os.environ.get("WATCH_API_ID") or os.environ.get("TG_API_ID")
+    api_hash = os.environ.get("WATCH_API_HASH") or os.environ.get("TG_API_HASH")
+    session = os.environ.get("WATCH_SESSION") or os.environ.get("TG_SESSION", "")
+    if not session:
+        session_file = os.environ.get("TG_SESSION_FILE", os.path.join(HERE, "session.txt"))
+        try:
+            with open(session_file, "r", encoding="utf-8") as fh:
+                session = fh.read().strip()
+        except Exception:
+            pass
+    try:
+        api_id = int(api_id or 0)
+    except (TypeError, ValueError):
+        api_id = 0
+    if not (api_id and api_hash and session):
+        raise SystemExit("WATCH_API_ID / WATCH_API_HASH / WATCH_SESSION မပါပါ (values မပြပါဘူး)")
+
+    client = TelegramClient(StringSession(session), api_id, api_hash)
+    state = State(STATE_FILE)
+    await client.connect()
+    if not await client.is_user_authorized():
+        await client.disconnect()
+        raise SystemExit("Session က authorize မဖြစ်တော့ဘူး။ အသစ်ထုတ်ပါ။")
+
+    log("watcher started")
+    try:
+        if args.now:
+            await scan_once(client, state, args.dry_run)
+        else:
+            while True:
+                wait, when = seconds_to_next_slot()
+                log(f"နောက်စစ်မည့်အချိန်: {when.strftime('%Y-%m-%d %H:%M MMT')} ({int(wait)}s)")
+                await asyncio.sleep(wait)
+                await scan_once(client, state, args.dry_run)
+    finally:
+        await client.disconnect()
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        sys.exit(0)

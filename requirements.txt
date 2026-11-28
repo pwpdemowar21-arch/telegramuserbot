@@ -2,3 +2,5 @@ pyrogram
 flask
 pymongo[srv]
 telethon>=1.37
+requests
+beautifulsoup4
