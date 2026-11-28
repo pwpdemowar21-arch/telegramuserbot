@@ -126,10 +126,16 @@ SERIES_PATTERNS = (
     r"\bs\d{1,2}\b",
     r"\bep(?:isode)?\.?\s*\d+",
     r"အပိုင်း\s*\d+",
+    r"အပိုင်း\s*[\(\[]?\s*\d+",
+    r"အပိုင်းသစ်",
     r"ပိုင်း\s*\d+",
+    r"စီစင်",
     r"ဆီရီးဇ်",
     r"^\s*တွဲ\s*\d+",
 )
+
+
+BURMESE_DIGITS = str.maketrans("၀၁၂၃၄၅၆၇၈၉", "0123456789")
 
 
 def norm_title(text: str) -> str:
@@ -137,6 +143,7 @@ def norm_title(text: str) -> str:
     if not lines:
         return ""
     first = re.sub(r"^[^\w\u1000-\u109F]+", "", lines[0], flags=re.UNICODE)
+    first = first.translate(BURMESE_DIGITS)
     first = re.sub(r"https?://\S+", " ", first)
     first = re.sub(r"[^\w\u1000-\u109F]+", " ", first, flags=re.UNICODE)
     return re.sub(r"\s+", " ", first).strip().lower()
@@ -147,6 +154,14 @@ def similar(a: str, b: str) -> bool:
         return False
     if a == b:
         return True
+    compact_a = "".join(a.split())
+    compact_b = "".join(b.split())
+    if compact_a and compact_b:
+        if min(len(compact_a), len(compact_b)) >= 12:
+            if compact_a in compact_b or compact_b in compact_a:
+                return True
+        if difflib.SequenceMatcher(None, compact_a, compact_b).ratio() >= 0.86:
+            return True
     return difflib.SequenceMatcher(None, a, b).ratio() >= 0.82
 
 
@@ -335,10 +350,10 @@ class State:
 # Source grouping
 # ---------------------------------------------------------------------------
 
-async def collect_groups(client, entity, last_id: int):
+async def collect_groups(client, entity, last_id: int, limit: int = None):
     groups = []
     by_group = {}
-    async for msg in client.iter_messages(entity, min_id=last_id, limit=SCAN_LIMIT):
+    async for msg in client.iter_messages(entity, min_id=last_id, limit=limit or SCAN_LIMIT):
         if isinstance(msg, MessageService):
             continue
         gid = getattr(msg, "grouped_id", None)
@@ -410,17 +425,98 @@ async def group_messages(client, source, last_id: int):
     )
 
 
-async def find_movie_group_in_channel(client, entity, limit: int = 30):
+def compact_key(text: str) -> str:
+    return re.sub(r"\s+", "", norm_title(text))
+
+
+async def find_movie_group_in_channel(client, entity, limit: int = 30, title: str = ""):
     groups = combine_photo_video_groups(
-        await collect_groups(client, entity, 0)
+        await collect_groups(client, entity, 0, limit)
     )
+    candidates = []
     for group in groups:
         if not movie_messages(group) or best_photo(group) is None:
             continue
         if not all(is_forwardable(m) for m in group):
             continue
-        return group
-    return None
+        score = 0.0
+        if title:
+            want = compact_key(title)
+            got = compact_key(group_title(group))
+            if want and got:
+                score = difflib.SequenceMatcher(None, want, got).ratio()
+                if score < 0.62:
+                    continue
+        candidates.append((score, group))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda pair: pair[0], reverse=True)
+    return candidates[0][1]
+
+
+async def find_video_near(client, channel_id: int, msg_id: int, title: str):
+    """Linked posts often contain a photo, then the video in the next post."""
+    ids = [msg_id - 1, msg_id, msg_id + 1, msg_id + 2]
+    try:
+        got = await client.get_messages(channel_id, ids=ids)
+    except Exception:
+        return None
+    messages = [
+        m for m in (got or []) if m and not isinstance(m, MessageService)
+    ]
+    videos = [m for m in messages if is_video_msg(m) and is_forwardable(m)]
+    if not videos:
+        return None
+    want = compact_key(title)
+
+    def score_of(msg):
+        got_title = compact_key(caption_title(getattr(msg, "message", "")))
+        return (
+            difflib.SequenceMatcher(None, want, got_title).ratio()
+            if want and got_title else 0.0
+        )
+
+    best = max(videos, key=score_of)
+    if want and score_of(best) < 0.62:
+        return None
+    photos = [
+        m for m in messages if getattr(m, "photo", None) is not None and is_forwardable(m)
+    ]
+    photo = max(photos, key=score_of) if photos else None
+    if photo is not None and want and score_of(photo) < 0.62:
+        photo = None
+    return ([photo, best] if photo else [best])
+
+
+async def resolve_linked_video(client, channel_id: int, msg_id: int, title: str):
+    """Follow photo-only mirror links until a matching video is found."""
+    seen = set()
+    entity = channel_id
+    for _ in range(3):
+        pair = (int(channel_id), int(msg_id))
+        if pair in seen:
+            break
+        seen.add(pair)
+        try:
+            got = await client.get_messages(channel_id, ids=[int(msg_id)])
+        except Exception:
+            return None, entity
+        found = [
+            m for m in (got or []) if m and not isinstance(m, MessageService)
+        ]
+        if not found:
+            return None, entity
+        entity = getattr(found[0], "chat", entity)
+        if movie_messages(found):
+            return found, entity
+        nearby = await find_video_near(client, channel_id, int(msg_id), title)
+        if nearby:
+            return nearby, entity
+        nested = find_movie_link(getattr(found[0], "message", "") or "")
+        if not nested:
+            return None, entity
+        channel_id, msg_id = nested
+    return None, entity
 
 
 async def build_item(client, label: str, source_entity, group):
@@ -432,7 +528,7 @@ async def build_item(client, label: str, source_entity, group):
     title_key = norm_title(display) or norm_title(caption)
     if not title_key:
         return None, "no title"
-    if is_series(display):
+    if is_series(display) or is_series(caption):
         return None, "series — @UwinzawnyuntBot ဆီ မပို့ဘူး"
 
     post_entity = source_entity
@@ -444,35 +540,75 @@ async def build_item(client, label: str, source_entity, group):
     invite = find_invite_link(caption)
     marker = has_movie_marker(caption)
 
+    resolved = False
+    tme_error = ""
     if tme_link and ("mwmain" in label.lower() or marker or not direct_videos):
         channel_id, msg_id = tme_link
         try:
             fetched = await client.get_messages(channel_id, ids=[msg_id])
+            found = [
+                m for m in (fetched or []) if m and not isinstance(m, MessageService)
+            ]
+            if not found:
+                return None, "link post မရပါ"
+            if movie_messages(found):
+                post_messages = found
+                try:
+                    post_entity = await client.get_entity(channel_id)
+                except Exception:
+                    post_entity = getattr(found[0], "chat", channel_id)
+                poster_entity = post_entity
+                resolved = True
+            else:
+                linked, linked_entity = await resolve_linked_video(
+                    client, channel_id, int(msg_id), display
+                )
+                if linked:
+                    post_messages = linked
+                    post_entity = linked_entity
+                    poster_entity = linked_entity
+                    resolved = True
+                else:
+                    tme_error = "link post မှာ ဗီဒီယို မပါပါ"
         except Exception as exc:
-            return None, "link read failed: " + safe_err(exc)
-        post_messages = [
-            m for m in (fetched or []) if m and not isinstance(m, MessageService)
-        ]
-        if not post_messages:
-            return None, "link post မရပါ"
-        try:
-            post_entity = await client.get_entity(channel_id)
-        except Exception:
-            post_entity = channel_id
-    elif invite and (marker or not direct_videos):
+            tme_error = "link read failed: " + safe_err(exc)
+
+    if not resolved and invite and (marker or not direct_videos):
         try:
             post_entity = await asyncio.wait_for(client.get_entity(invite), 8)
             found = await asyncio.wait_for(
-                find_movie_group_in_channel(client, post_entity, INVITE_SCAN_LIMIT),
+                find_movie_group_in_channel(client, post_entity, INVITE_SCAN_LIMIT, display),
                 20,
             )
         except Exception as exc:
-            return None, "invite read failed: " + safe_err(exc)
+            reason = "invite read failed: " + safe_err(exc)
+            return None, (tme_error + " | " + reason) if tme_error else reason
         if not found:
-            return None, "invite ထဲမှာ ဇာတ်ကား မတွေ့ဘူး"
+            reason = "invite ထဲမှာ ဇာတ်ကား မတွေ့ဘူး"
+            return None, (tme_error + " | " + reason) if tme_error else reason
         post_messages = found
-    elif "mwmain" in label.lower():
-        return None, "no movie link"
+        poster_entity = post_entity
+        resolved = True
+
+    if not resolved and "mwmain" in label.lower():
+        return None, tme_error or "no movie link"
+
+    linked_caption = next(
+        (m.message for m in post_messages
+         if is_video_msg(m) and getattr(m, "message", "") and m.message.strip()),
+        "",
+    ) or next(
+        (m.message for m in post_messages if getattr(m, "message", "") and m.message.strip()),
+        "",
+    )
+    if linked_caption and linked_caption != caption and ("mwmain" in label.lower() or marker):
+        caption = linked_caption
+        display = caption_title(caption).strip()
+        title_key = norm_title(display) or norm_title(caption)
+        if not title_key:
+            return None, "no title"
+        if is_series(display) or is_series(caption):
+            return None, "series — @UwinzawnyuntBot ဆီ မပို့ဘူး"
 
     videos = movie_messages(post_messages)
     if not videos:
