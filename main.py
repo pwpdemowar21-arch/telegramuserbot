@@ -46,6 +46,7 @@ DB_PEER_HASH_FILE = os.path.join(
     tempfile.gettempdir(), "db_peer_hash.txt"
 )
 BOT_VERSION = "v30"
+_watch_lock = asyncio.Lock()
 
 URL_PATTERN = re.compile(r"(?:https?://|www\.|t\.me/)\S+", re.IGNORECASE)
 MYANMAR_PATTERN = re.compile(r"[\u1000-\u109F]")
@@ -798,6 +799,47 @@ if FILTER_CHANNEL:
             logger.info("DB channel post seen (peer not cached yet)")
 
 
+def _watch_credentials():
+    raw_id = os.getenv("WATCH_API_ID") or os.getenv("TG_API_ID") or str(API_ID or "")
+    api_hash = os.getenv("WATCH_API_HASH") or os.getenv("TG_API_HASH") or API_HASH
+    session = os.getenv("WATCH_SESSION") or os.getenv("TG_SESSION") or ""
+    try:
+        api_id = int(raw_id)
+    except (TypeError, ValueError):
+        api_id = 0
+    return api_id, (api_hash or "").strip(), session.strip()
+
+
+async def run_watch_scan(dry_run: bool = False):
+    """Run one movie-watcher scan without stopping the existing bot."""
+    api_id, api_hash, session = _watch_credentials()
+    if not (api_id and api_hash and session):
+        return False, (
+            "Watcher session မရှိသေးပါ။ Render env မှာ "
+            "WATCH_API_ID / WATCH_API_HASH / WATCH_SESSION ထည့်ပါ။"
+        )
+    try:
+        from telethon import TelegramClient
+        from telethon.sessions import StringSession
+        import watcher
+    except Exception as exc:
+        return False, "Watcher module မရနိုင်ပါ: " + type(exc).__name__
+
+    async with _watch_lock:
+        client = TelegramClient(StringSession(session), api_id, api_hash)
+        try:
+            await client.connect()
+            state = watcher.State(watcher.STATE_FILE)
+            await watcher.scan_once(client, state, dry_run=dry_run)
+            state.save()
+            return True, "စစ်ဆေးမှု ပြီးပါပြီ။"
+        except Exception as exc:
+            watcher.log("watch command error: " + type(exc).__name__)
+            return False, "scan error: " + type(exc).__name__
+        finally:
+            await client.disconnect()
+
+
 HELP_TEXT = (
     "🎬 Movie Vault Bot (File Saving)\n\n"
     "📥 **Movie သိမ်းခြင်း:**\n"
@@ -811,7 +853,9 @@ HELP_TEXT = (
     "📊 /stats - သိမ်းထားတဲ့ movie အရေအတွက်\n"
     "🔗 /sources - forward လုပ်ခဲ့တဲ့ ရင်းမြစ်များ (channel id + title)\n"
     "🧪 /debug - config စစ်ဆေးရန်\n"
-    "🔑 /hash <access_hash> - DB channel access_hash ထည့်ရန်"
+    "🔑 /hash <access_hash> - DB channel access_hash ထည့်ရန်\n"
+    "🎬 /watch - ဇာတ်ကားစောင့်ကြည့်စစ်ဆေးမှု ချက်ချင်းလုပ်ရန်\n"
+    "🧪 /watchdry - ဘာမှ မပို့ဘဲ ဆုံးဖြတ်ချက်ကိုသာ ကြည့်ရန်"
 )
 
 
@@ -1096,6 +1140,14 @@ async def dm_router(_, message: Message):
             return
         if cmd == "ping":
             await message.reply_text("✅ pong - bot အလုပ်လုပ်နေပါတယ်")
+            return
+        if cmd == "watch":
+            ok, msg = await run_watch_scan(dry_run=False)
+            await message.reply_text(("✅ " if ok else "⚠️ ") + msg)
+            return
+        if cmd == "watchdry":
+            ok, msg = await run_watch_scan(dry_run=True)
+            await message.reply_text(("✅ " if ok else "⚠️ ") + msg)
             return
         return
 
@@ -1547,6 +1599,26 @@ async def start_with_retry(client):
             await asyncio.sleep(20)
 
 
+async def watch_worker():
+    """Keep the 9/17/21/22 MMT watcher schedule without stopping the bot."""
+    while True:
+        try:
+            import watcher
+
+            seconds, _ = watcher.seconds_to_next_slot()
+            await asyncio.sleep(max(1.0, seconds))
+            if _watch_lock.locked():
+                continue
+            ok, msg = await run_watch_scan(dry_run=False)
+            if not ok:
+                logger.warning("watcher: " + msg)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning(f"watch worker error: {type(exc).__name__}")
+            await asyncio.sleep(60)
+
+
 async def bootstrap():
     logger.info(
         "bootstrap v%s: FILTER_CHANNEL=%r DB_PEER_HASH=%s",
@@ -1570,6 +1642,7 @@ async def bootstrap():
             logger.warning(f"post-setup storage peer check: {type(_pe).__name__}: {_pe}")
     except Exception as e:
         logger.error(f"peer setup: {e}")
+    asyncio.create_task(watch_worker())
     await idle()
 
 
