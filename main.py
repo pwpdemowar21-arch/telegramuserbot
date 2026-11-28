@@ -814,9 +814,17 @@ async def run_watch_scan(dry_run: bool = False):
     """Run one movie-watcher scan without stopping the existing bot."""
     api_id, api_hash, session = _watch_credentials()
     if not (api_id and api_hash and session):
+        missing = []
+        if not api_id:
+            missing.append("WATCH_API_ID")
+        if not api_hash:
+            missing.append("WATCH_API_HASH")
+        if not session:
+            missing.append("WATCH_SESSION")
         return False, (
-            "Watcher session မရှိသေးပါ။ Render env မှာ "
-            "WATCH_API_ID / WATCH_API_HASH / WATCH_SESSION ထည့်ပါ။"
+            "Watcher session မရှိသေးပါ။ ပျောက်နေတာ: "
+            + ", ".join(missing)
+            + "။ Render env မှာ ထည့်ပါ။"
         )
     try:
         from telethon import TelegramClient
