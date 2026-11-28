@@ -461,9 +461,10 @@ async def build_item(client, label: str, source_entity, group):
             post_entity = channel_id
     elif invite and (marker or not direct_videos):
         try:
-            post_entity = await client.get_entity(invite)
-            found = await find_movie_group_in_channel(
-                client, post_entity, INVITE_SCAN_LIMIT
+            post_entity = await asyncio.wait_for(client.get_entity(invite), 8)
+            found = await asyncio.wait_for(
+                find_movie_group_in_channel(client, post_entity, INVITE_SCAN_LIMIT),
+                20,
             )
         except Exception as exc:
             return None, "invite read failed: " + safe_err(exc)
@@ -506,36 +507,34 @@ async def build_item(client, label: str, source_entity, group):
 # Read-only duplicate checks
 # ---------------------------------------------------------------------------
 
-async def target_has_movie(client, title_key: str, sigs) -> bool:
-    if not TARGET_CHANNEL:
-        return False
-    async for msg in client.iter_messages(TARGET_CHANNEL, limit=TARGET_SCAN_LIMIT):
-        key = norm_title(getattr(msg, "message", ""))
-        if key and (key == title_key or similar(key, title_key)):
-            return True
-        sig = file_sig(msg)
-        if sig and sig in sigs:
-            return True
-    return False
-
-
-async def bot_dm_has_movie(client, bot, title_key: str, sigs) -> bool:
-    """Detect movies already posted in earlier bot flows (manual or scripted)."""
+async def load_index(client, peer, limit: int):
+    """Read one peer once and reuse it for every movie in this scan."""
+    titles, sigs = set(), set()
     try:
-        msgs = await client.get_messages(bot, limit=DM_SCAN_LIMIT)
+        msgs = await client.get_messages(peer, limit=limit)
     except Exception as exc:
-        log("bot DM duplicate scan failed: " + safe_err(exc))
-        return False
+        log("duplicate index မရပါ: " + safe_err(exc))
+        return titles, sigs
     for msg in msgs or []:
         if not msg:
             continue
-        sig = file_sig(msg)
-        if sig and sig in sigs:
-            return True
         key = norm_title(getattr(msg, "message", ""))
-        if key and similar(key, title_key):
-            return True
-    return False
+        if key:
+            titles.add(key)
+        sig = file_sig(msg)
+        if sig:
+            sigs.add(sig)
+    log("duplicate index: " + str(len(titles)) + " titles, " + str(len(sigs)) + " files")
+    return titles, sigs
+
+
+def in_index(index, title_key: str, sigs) -> bool:
+    titles, known_sigs = index
+    if any(sig in known_sigs for sig in sigs):
+        return True
+    if title_key in titles:
+        return True
+    return any(similar(key, title_key) for key in titles)
 
 
 async def saved_movie_titles(client, limit: int = SAVED_SCAN_LIMIT) -> set:
@@ -765,6 +764,8 @@ async def scan_once(client, state: State, dry_run: bool) -> None:
         return
 
     saved_titles = await saved_movie_titles(client)
+    target_index = await load_index(client, TARGET_CHANNEL, TARGET_SCAN_LIMIT)
+    dm_index = await load_index(client, bot, DM_SCAN_LIMIT)
 
     for raw in SOURCES:
         label = raw
@@ -816,21 +817,17 @@ async def scan_once(client, state: State, dry_run: bool) -> None:
                     state.mark(keys)
                 continue
 
-            try:
-                if await target_has_movie(client, item["title_key"], item["sigs"]):
-                    log(f"   SKIP {gid}: ချန်နယ်မှာ တင်ထားပီးသား")
-                    if not dry_run:
-                        state.set_last_id(key, gid)
-                        state.mark(keys)
-                    continue
-                if await bot_dm_has_movie(client, bot, item["title_key"], item["sigs"]):
-                    log(f"   SKIP {gid}: bot DM မှာ ပို့ပြီးသား")
-                    if not dry_run:
-                        state.set_last_id(key, gid)
-                        state.mark(keys)
-                    continue
-            except Exception as exc:
-                log(f"   SKIP {gid}: duplicate စစ်ရင် error — " + safe_err(exc))
+            if in_index(target_index, item["title_key"], item["sigs"]):
+                log(f"   SKIP {gid}: ချန်နယ်မှာ တင်ထားပီးသား")
+                if not dry_run:
+                    state.set_last_id(key, gid)
+                    state.mark(keys)
+                continue
+            if in_index(dm_index, item["title_key"], item["sigs"]):
+                log(f"   SKIP {gid}: bot DM မှာ ပို့ပြီးသား")
+                if not dry_run:
+                    state.set_last_id(key, gid)
+                    state.mark(keys)
                 continue
 
             log(f"   FOUND {gid}: {item['title_key'][:60]} | videos={len(item['video_ids'])}")
