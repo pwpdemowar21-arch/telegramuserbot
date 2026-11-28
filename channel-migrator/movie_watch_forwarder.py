@@ -10,8 +10,10 @@ Publish flow (copied from movie-reposter, which is proven working):
     /cancel -> /newpost -> poster photo -> caption/synopsis -> a
             -> video file(s) -> a -> wait for bot confirmation
 
-Only forwardable posts are used. A clear photo from the post is the poster;
-video thumbnails are never used as posters. Series are skipped. Before
+Only forwardable posts are used. A clear photo from the post is the poster,
+except for @mwmainchannel007: its poster and full synopsis come from the
+HomieTV movie catalog while the video still comes from the mwmain post.
+Video thumbnails are never used as posters. Series are skipped. Before
 posting, a movie is checked read-only against the target channel, the bot DM
 and Saved Messages. Posted movies are recorded in Saved Messages.
 
@@ -22,13 +24,14 @@ hardcoded or printed.
 import argparse
 import asyncio
 import difflib
+import io
 import json
 import os
 import re
 import sys
 import time
 from datetime import datetime, timedelta, timezone
-from urllib.parse import quote_plus
+from urllib.parse import parse_qs, quote, quote_plus, urlparse
 
 import requests
 from bs4 import BeautifulSoup
@@ -66,6 +69,11 @@ DELAY = float(os.environ.get("DELAY", "2.0"))
 CONFIRM_TIMEOUT = float(os.environ.get("CONFIRM_TIMEOUT", "420"))
 MAX_SEEN_KEYS = int(os.environ.get("MAX_SEEN_KEYS", "3000"))
 TMDB_API_KEY = os.environ.get("TMDB_API_KEY", "").strip()
+HOMIE_LIST_URLS = tuple(
+    "https://www.homietv.com/movies/pages/%d" % n for n in (1, 2, 3)
+)
+JINA_PREFIX = "https://r.jina.ai/"
+HOMIE_CACHE_SECONDS = float(os.environ.get("HOMIE_CACHE_SECONDS", "1800"))
 
 
 def log(msg: str) -> None:
@@ -616,13 +624,22 @@ async def build_item(client, label: str, source_entity, group):
     if not all(is_forwardable(m) for m in post_messages):
         return None, "forwarding disabled"
 
-    poster = best_photo(post_messages) or best_photo(group)
-    if poster is None:
-        return None, "no clear photo"
-
     watch_id = max(m.id for m in group)
     post_id = max(m.id for m in post_messages)
+    poster_url = ""
+    poster_proxy = ""
+    poster_id = 0
     synopsis = clean_synopsis(caption, display)
+    need_homie = "mwmain" in label.lower()
+
+    if need_homie:
+        poster_entity = None
+    else:
+        poster = best_photo(post_messages) or best_photo(group)
+        if poster is None:
+            return None, "no clear photo"
+        poster_id = poster.id
+
     return {
         "label": label,
         "title": display[:4000],
@@ -632,7 +649,10 @@ async def build_item(client, label: str, source_entity, group):
         "post_link": telegram_link(post_entity, post_id),
         "post_entity": post_entity,
         "poster_entity": poster_entity,
-        "poster_id": poster.id,
+        "poster_url": poster_url,
+        "poster_proxy": poster_proxy,
+        "poster_id": poster_id,
+        "need_homie": need_homie,
         "video_ids": [m.id for m in videos],
         "sigs": [s for m in post_messages if (s := file_sig(m))],
         "last_id": watch_id,
@@ -697,37 +717,159 @@ async def saved_movie_titles(client, limit: int = SAVED_SCAN_LIMIT) -> set:
 # Synopsis fallback (movie-reposter code)
 # ---------------------------------------------------------------------------
 
-async def homietv_lookup(title: str) -> str:
-    if not title:
-        return ""
-    urls = [
-        "https://www.homietv.com/?s=" + quote_plus(title),
-        "https://homietv.com/?s=" + quote_plus(title),
-    ]
-    for url in urls:
+HTTP_UA = {"User-Agent": "Mozilla/5.0"}
+_HOMIE_CATALOG = {"at": 0.0, "items": []}
+
+
+def fetch_page_text(url: str) -> str:
+    candidates = (url, JINA_PREFIX + url, JINA_PREFIX + url)
+    for candidate in candidates:
         try:
-            res = await asyncio.to_thread(
-                requests.get, url, timeout=15,
-                headers={"User-Agent": "Mozilla/5.0"},
-            )
-            if res.status_code != 200 or len(res.text) < 500:
-                continue
-            soup = BeautifulSoup(res.text, "html.parser")
-            node = (soup.select_one("div.entry-content")
-                    or soup.select_one("article")
-                    or soup.select_one("div.post-content"))
-            chunks = []
-            if node:
-                chunks = [p.get_text(" ", strip=True) for p in node.find_all("p")]
-            meta = soup.find("meta", attrs={"name": "description"})
-            if meta and meta.get("content"):
-                chunks.append(meta["content"])
-            good = [c for c in chunks if len(c) >= 60]
-            if good:
-                return clean_synopsis(max(good, key=len), title)
-        except Exception as exc:
-            log("HomieTV lookup skipped: " + safe_err(exc))
+            res = requests.get(candidate, timeout=25, headers=HTTP_UA)
+            if res.status_code == 200 and len(res.text) > 500:
+                return res.text
+        except Exception:
+            continue
     return ""
+
+
+def original_image_url(img_url: str) -> str:
+    try:
+        found = parse_qs(urlparse(img_url).query).get("url") or []
+        if found:
+            return found[0]
+    except Exception:
+        pass
+    return img_url
+
+
+_HOMIE_ITEM_RE = re.compile(
+    r"\[!\[Image\s+\d+:[^\]]*\]\((?P<img>[^)]+)\)"
+    r"[^\n]*?###\s+(?P<title>.+?)\s*\]"
+    r"\((?P<url>https://www\.homietv\.com/movie/[^)]+)\)",
+    re.S,
+)
+
+
+def parse_homie_list(text: str):
+    items = []
+    for match in _HOMIE_ITEM_RE.finditer(text or ""):
+        title = match.group("title").strip()
+        url = match.group("url").strip()
+        img = match.group("img").strip()
+        if not (title and url and img):
+            continue
+        items.append({
+            "title": title,
+            "url": url,
+            "image": original_image_url(img),
+            "proxy_image": img,
+        })
+    seen = set()
+    result = []
+    for item in items:
+        if item["url"] in seen:
+            continue
+        seen.add(item["url"])
+        result.append(item)
+    return result
+
+
+async def homietv_catalog():
+    now = time.time()
+    cached = _HOMIE_CATALOG["items"]
+    if cached and now - _HOMIE_CATALOG["at"] < HOMIE_CACHE_SECONDS:
+        return cached
+    items = []
+    failed = 0
+    for page, url in enumerate(HOMIE_LIST_URLS, 1):
+        text = await asyncio.to_thread(fetch_page_text, url)
+        if not text:
+            failed += 1
+            log("HomieTV page " + str(page) + " မရပါ")
+            continue
+        items.extend(parse_homie_list(text))
+    _HOMIE_CATALOG["at"] = now if items and not failed else 0.0
+    _HOMIE_CATALOG["items"] = items
+    if items:
+        log("HomieTV catalog: " + str(len(items)) + " movies")
+    return items
+
+
+def homie_score(title: str, candidate: str) -> float:
+    want = compact_key(title)
+    got = compact_key(candidate)
+    if not want or not got:
+        return 0.0
+    return difflib.SequenceMatcher(None, want, got).ratio()
+
+
+async def homietv_movie(title: str):
+    if not title:
+        return None
+    items = await homietv_catalog()
+    if not items:
+        return None
+    best = max(items, key=lambda item: homie_score(title, item["title"]))
+    if homie_score(title, best["title"]) < 0.62:
+        return None
+    text = await asyncio.to_thread(fetch_page_text, best["url"])
+    if not text:
+        return None
+    start = text.find("### Synopsis")
+    if start < 0:
+        return None
+    end = text.find("### Download Links", start)
+    block = text[start + len("### Synopsis"): end if end > start else None]
+    skip = (
+        "file size", "quality", "format", "duration", "genre",
+        "subtitle", "download links", "published time", "url source",
+        "title:",
+    )
+    lines = []
+    for raw in (block or "").splitlines():
+        line = raw.strip()
+        low = line.lower()
+        if not line or line.startswith("![") or line.startswith("|"):
+            continue
+        if any(marker in low for marker in skip):
+            continue
+        if homie_score(title, line) >= 0.90:
+            continue
+        lines.append(line)
+    synopsis = clean_synopsis("\n".join(lines), title)
+    if len(synopsis) < 40:
+        return None
+    return {
+        "title": best["title"],
+        "url": best["url"],
+        "image": best["image"],
+        "proxy_image": best["proxy_image"],
+        "synopsis": synopsis,
+    }
+
+
+async def homietv_lookup(title: str) -> str:
+    found = await homietv_movie(title)
+    return found["synopsis"] if found else ""
+
+
+def download_image(image_url: str, proxy_url: str = "") -> bytes:
+    candidates = []
+    if image_url:
+        candidates.append(image_url)
+        candidates.append("https://wsrv.nl/?url=" + quote(image_url, safe="") + "&w=1280")
+    if proxy_url:
+        candidates.append(proxy_url.replace("w=3840", "w=1280"))
+    for candidate in candidates:
+        try:
+            res = requests.get(candidate, timeout=40, headers=HTTP_UA)
+            ctype = str(res.headers.get("content-type", ""))
+            if res.status_code == 200 and "image" in ctype and len(res.content) > 10000:
+                return res.content
+        except Exception:
+            continue
+    raise RuntimeError("image download failed")
 
 
 async def tmdb_lookup(title: str) -> str:
@@ -859,12 +1001,25 @@ async def publish_item(client, bot, item):
         await asyncio.sleep(1.5)
         await retry(lambda: client.send_message(bot, "/newpost"))
         await asyncio.sleep(2)
-        if not item.get("poster_id"):
-            return False, "", "no poster photo"
-        await retry(
-            lambda: client.forward_messages(bot, [item["poster_id"]],
-                                            from_peer=poster_entity)
-        )
+        if item.get("poster_url"):
+            try:
+                poster_data = await asyncio.to_thread(
+                    download_image, item["poster_url"], item.get("poster_proxy", "")
+                )
+            except Exception as exc:
+                return False, "", "poster image failed: " + safe_err(exc)
+            await retry(
+                lambda data=poster_data: client.send_file(
+                    bot, io.BytesIO(data), allow_cache=False
+                )
+            )
+        else:
+            if not item.get("poster_id"):
+                return False, "", "no poster photo"
+            await retry(
+                lambda: client.forward_messages(bot, [item["poster_id"]],
+                                                from_peer=poster_entity)
+            )
         await asyncio.sleep(1.3)
         await retry(lambda: client.send_message(bot, caption[:4000]))
         await asyncio.sleep(1)
@@ -965,6 +1120,16 @@ async def scan_once(client, state: State, dry_run: bool) -> None:
                     state.set_last_id(key, gid)
                     state.mark(keys)
                 continue
+
+            if item.get("need_homie"):
+                homie = await homietv_movie(item["title"])
+                if not homie:
+                    log(f"   SKIP {gid}: HomieTV ပုံ/ဇာတ်ညွှန်း မရပါ — last_id မရွှေ့ဘူး")
+                    continue
+                item["poster_url"] = homie["image"]
+                item["poster_proxy"] = homie["proxy_image"]
+                item["synopsis"] = homie["synopsis"]
+                log("   HomieTV poster + synopsis: " + homie["title"][:60])
 
             log(f"   FOUND {gid}: {item['title_key'][:60]} | videos={len(item['video_ids'])}")
             if dry_run:
