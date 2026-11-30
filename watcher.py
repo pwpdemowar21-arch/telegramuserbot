@@ -61,6 +61,12 @@ STATE_FILE = os.environ.get("STATE_FILE", os.path.join(HERE, "movie_watch_state.
 LOG_FILE = os.path.join(HERE, "movie_watch_forwarder.log")
 
 SCAN_LIMIT = int(os.environ.get("SCAN_LIMIT", "200"))
+try:
+    SCAN_AFTER = datetime.strptime(
+        os.environ.get("SCAN_AFTER", "2026-11-29"), "%Y-%m-%d"
+    ).replace(tzinfo=MMT)
+except Exception:
+    SCAN_AFTER = datetime(2026, 11, 29, tzinfo=MMT)
 TARGET_SCAN_LIMIT = int(os.environ.get("TARGET_SCAN_LIMIT", "1200"))
 DM_SCAN_LIMIT = int(os.environ.get("DM_SCAN_LIMIT", "400"))
 SAVED_SCAN_LIMIT = int(os.environ.get("SAVED_SCAN_LIMIT", "200"))
@@ -364,6 +370,12 @@ async def collect_groups(client, entity, last_id: int, limit: int = None):
     async for msg in client.iter_messages(entity, min_id=last_id, limit=limit or SCAN_LIMIT):
         if isinstance(msg, MessageService):
             continue
+        when = getattr(msg, "date", None)
+        if when is not None:
+            if when.tzinfo is None:
+                when = when.replace(tzinfo=timezone.utc)
+            if when.astimezone(MMT) < SCAN_AFTER:
+                continue
         gid = getattr(msg, "grouped_id", None)
         if gid:
             if gid not in by_group:

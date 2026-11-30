@@ -874,13 +874,13 @@ async def run_watch_scan(dry_run: bool = False):
             await client.connect()
             state = watcher.State(watcher.STATE_FILE)
             await asyncio.wait_for(
-                watcher.scan_once(client, state, dry_run=dry_run), timeout=240
+                watcher.scan_once(client, state, dry_run=dry_run), timeout=600
             )
             state.save()
             return True, "စစ်ဆေးမှု ပြီးပါပြီ။"
         except asyncio.TimeoutError:
             watcher.log("watch command timeout")
-            return False, "scan timeout (၄ မိနစ်) — နောက်တစ်ခေါက် ထပ်စမ်းပါ။"
+            return False, "scan timeout (၁၀ မိနစ်) — နောက်တစ်ခေါက် ထပ်စမ်းပါ။"
         except Exception as exc:
             watcher.log("watch command error: " + type(exc).__name__)
             return False, "scan error: " + type(exc).__name__
