@@ -1161,6 +1161,22 @@ def seconds_to_next_slot(now=None):
     return max(0, (nxt - now).total_seconds()), nxt
 
 
+def load_db_session() -> str:
+    """Prefer the session created on Render and stored in MongoDB."""
+    uri = os.environ.get("MONGODB_URI", "").strip()
+    if not uri:
+        return ""
+    try:
+        from pymongo import MongoClient
+
+        client = MongoClient(uri, serverSelectionTimeoutMS=5000)
+        db = client.get_default_database() or client["movie_filter"]
+        doc = db["watch_session"].find_one({"_id": "main"})
+        return str((doc or {}).get("session", "") or "").strip()
+    except Exception:
+        return ""
+
+
 async def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--now", action="store_true", help="run one scan immediately")
@@ -1169,7 +1185,9 @@ async def main() -> None:
 
     api_id = os.environ.get("WATCH_API_ID") or os.environ.get("TG_API_ID")
     api_hash = os.environ.get("WATCH_API_HASH") or os.environ.get("TG_API_HASH")
-    session = os.environ.get("WATCH_SESSION") or os.environ.get("TG_SESSION", "")
+    session = load_db_session()
+    if not session:
+        session = os.environ.get("WATCH_SESSION") or os.environ.get("TG_SESSION", "")
     if not session:
         session_file = os.environ.get("TG_SESSION_FILE", os.path.join(HERE, "session.txt"))
         try:

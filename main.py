@@ -107,6 +107,7 @@ class Store:
                     db = self.client["movie_filter"]
                 self.movies_col = db["movies"]
                 self.pending_col = db["pending"]
+                self.db = db
                 self.client.admin.command("ping")
                 self.mongo = True
                 logger.info("MongoDB connected")
@@ -176,6 +177,30 @@ class Store:
         data.pop("pending", None)
         save_json(data)
 
+    def get_watch_session(self):
+        if not self.mongo:
+            return ""
+        try:
+            doc = self.db["watch_session"].find_one({"_id": "main"})
+            return str((doc or {}).get("session", "") or "").strip()
+        except Exception as exc:
+            logger.warning(f"watch session read failed: {exc}")
+            return ""
+
+    def set_watch_session(self, session):
+        if not self.mongo:
+            return False
+        try:
+            self.db["watch_session"].replace_one(
+                {"_id": "main"},
+                {"_id": "main", "session": str(session).strip()},
+                upsert=True,
+            )
+            return True
+        except Exception as exc:
+            logger.error(f"watch session save failed: {exc}")
+            return False
+
 
 def load_json():
     try:
@@ -196,6 +221,7 @@ def save_json(data):
 store = Store()
 pending = []
 current_tag = ""
+pending_logins = {}
 
 
 def clean_text(text):
@@ -802,7 +828,13 @@ if FILTER_CHANNEL:
 def _watch_credentials():
     raw_id = os.getenv("WATCH_API_ID") or os.getenv("TG_API_ID") or str(API_ID or "")
     api_hash = os.getenv("WATCH_API_HASH") or os.getenv("TG_API_HASH") or API_HASH
-    session = os.getenv("WATCH_SESSION") or os.getenv("TG_SESSION") or ""
+    session = ""
+    try:
+        session = store.get_watch_session() or ""
+    except Exception:
+        session = ""
+    if not session:
+        session = os.getenv("WATCH_SESSION") or os.getenv("TG_SESSION") or ""
     try:
         api_id = int(raw_id)
     except (TypeError, ValueError):
@@ -848,6 +880,84 @@ async def run_watch_scan(dry_run: bool = False):
             await client.disconnect()
 
 
+async def handle_watch_login(message, cmd, arg, uid):
+    """Create a fresh watcher session on Render and keep it only in MongoDB."""
+    global pending_logins
+    api_id, api_hash, _ = _watch_credentials()
+    if not (api_id and api_hash):
+        await message.reply_text("⚠️ Watcher API credentials မရှိပါ။")
+        return
+
+    if cmd == "watchlogin":
+        phone = arg.strip()
+        if not phone:
+            await message.reply_text("📲 `/watchlogin <phone>` ပို့ပါ။")
+            return
+        old = pending_logins.pop(uid, None)
+        if old:
+            try:
+                await old["client"].disconnect()
+            except Exception:
+                pass
+        try:
+            from telethon import TelegramClient
+            from telethon.sessions import StringSession
+
+            client = TelegramClient(StringSession(), api_id, api_hash)
+            await client.connect()
+            sent = await client.send_code_request(phone)
+            pending_logins[uid] = {
+                "client": client,
+                "phone": phone,
+                "hash": sent.phone_code_hash,
+            }
+            await message.reply_text("✅ Code ပို့ပြီးပါပြီ။ `/watchcode <code>` ပြန်ပို့ပါ။")
+        except Exception as exc:
+            await message.reply_text("⚠️ Login စတင်လို့မရပါ: " + type(exc).__name__)
+        return
+
+    state = pending_logins.get(uid)
+    if not state:
+        await message.reply_text("⚠️ အရင် `/watchlogin` မလုပ်ရသေးပါ။")
+        return
+
+    if cmd == "watchcode":
+        code = arg.strip()
+        if not code:
+            await message.reply_text("⚠️ `/watchcode <code>` ပို့ပါ။")
+            return
+        try:
+            await state["client"].sign_in(
+                state["phone"], code, phone_code_hash=state["hash"]
+            )
+        except Exception as exc:
+            if type(exc).__name__ == "SessionPasswordNeededError":
+                await message.reply_text("🔐 2FA password လိုပါတယ် — `/watchpass <password>` ပို့ပါ။")
+            else:
+                await message.reply_text("⚠️ Code မအောင်မြင်ပါ: " + type(exc).__name__ + "။ `/watchlogin <phone>` ပြန်စပါ။")
+            return
+    elif cmd == "watchpass":
+        try:
+            await state["client"].sign_in(password=arg.strip())
+        except Exception as exc:
+            await message.reply_text("⚠️ Password မအောင်မြင်ပါ: " + type(exc).__name__)
+            return
+    else:
+        return
+
+    try:
+        session = state["client"].session.save()
+        saved = store.set_watch_session(session)
+        await state["client"].disconnect()
+        pending_logins.pop(uid, None)
+        if saved:
+            await message.reply_text("✅ Session အသစ် သိမ်းပြီးပါပြီ။ `/watchdry` စစ်လို့ရပြီ။")
+        else:
+            await message.reply_text("⚠️ Session ရပေမယ့် DB မှာ မသိမ်းနိုင်ပါ။")
+    except Exception as exc:
+        await message.reply_text("⚠️ Session သိမ်းလို့မရပါ: " + type(exc).__name__)
+
+
 HELP_TEXT = (
     "🎬 Movie Vault Bot (File Saving)\n\n"
     "📥 **Movie သိမ်းခြင်း:**\n"
@@ -863,7 +973,8 @@ HELP_TEXT = (
     "🧪 /debug - config စစ်ဆေးရန်\n"
     "🔑 /hash <access_hash> - DB channel access_hash ထည့်ရန်\n"
     "🎬 /watch - ဇာတ်ကားစောင့်ကြည့်စစ်ဆေးမှု ချက်ချင်းလုပ်ရန်\n"
-    "🧪 /watchdry - ဘာမှ မပို့ဘဲ ဆုံးဖြတ်ချက်ကိုသာ ကြည့်ရန်"
+    "🧪 /watchdry - ဘာမှ မပို့ဘဲ ဆုံးဖြတ်ချက်ကိုသာ ကြည့်ရန်\n"
+    "🔐 /watchlogin <phone> - Watcher session အသစ်ထုတ်ရန် (Render ကနေသာ)"
 )
 
 
@@ -1098,7 +1209,8 @@ async def dm_router(_, message: Message):
 
     if text.startswith("/"):
         cmd, arg = parse_cmd(text)
-        logger.info(f"dm cmd: /{cmd} arg={arg!r}")
+        safe_arg = "[redacted]" if cmd in ("watchlogin", "watchcode", "watchpass") else arg
+        logger.info(f"dm cmd: /{cmd} arg={safe_arg!r}")
 
         if cmd in ("start", "help"):
             await message.reply_text(HELP_TEXT)
@@ -1148,6 +1260,10 @@ async def dm_router(_, message: Message):
             return
         if cmd == "ping":
             await message.reply_text("✅ pong - bot အလုပ်လုပ်နေပါတယ်")
+            return
+        if cmd in ("watchlogin", "watchcode", "watchpass"):
+            uid = message.from_user.id if message.from_user else None
+            await handle_watch_login(message, cmd, arg, uid)
             return
         if cmd == "watch":
             ok, msg = await run_watch_scan(dry_run=False)
