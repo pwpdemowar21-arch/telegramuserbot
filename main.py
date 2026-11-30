@@ -873,9 +873,14 @@ async def run_watch_scan(dry_run: bool = False):
         try:
             await client.connect()
             state = watcher.State(watcher.STATE_FILE)
-            await watcher.scan_once(client, state, dry_run=dry_run)
+            await asyncio.wait_for(
+                watcher.scan_once(client, state, dry_run=dry_run), timeout=240
+            )
             state.save()
             return True, "စစ်ဆေးမှု ပြီးပါပြီ။"
+        except asyncio.TimeoutError:
+            watcher.log("watch command timeout")
+            return False, "scan timeout (၄ မိနစ်) — နောက်တစ်ခေါက် ထပ်စမ်းပါ။"
         except Exception as exc:
             watcher.log("watch command error: " + type(exc).__name__)
             return False, "scan error: " + type(exc).__name__
@@ -1349,10 +1354,12 @@ async def dm_router(_, message: Message):
             await handle_watch_login(message, cmd, arg, uid)
             return
         if cmd == "watch":
+            await message.reply_text("🔄 စစ်ဆေးနေပါပြီ...")
             ok, msg = await run_watch_scan(dry_run=False)
             await message.reply_text(("✅ " if ok else "⚠️ ") + msg)
             return
         if cmd == "watchdry":
+            await message.reply_text("🔄 စစ်ဆေးနေပါပြီ...")
             ok, msg = await run_watch_scan(dry_run=True)
             await message.reply_text(("✅ " if ok else "⚠️ ") + msg)
             return
