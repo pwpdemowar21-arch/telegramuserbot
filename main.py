@@ -880,6 +880,60 @@ async def run_watch_scan(dry_run: bool = False):
             await client.disconnect()
 
 
+async def _login_cleanup(uid):
+    state = pending_logins.pop(uid, None)
+    if not state:
+        return
+    task = state.get("task")
+    if task and not task.done():
+        task.cancel()
+    client = state.get("client")
+    if client:
+        try:
+            await client.disconnect()
+        except Exception:
+            pass
+
+
+async def _save_watch_session(uid):
+    state = pending_logins.get(uid)
+    if not state:
+        return False
+    try:
+        session = state["client"].session.save()
+        saved = store.set_watch_session(session)
+    except Exception as exc:
+        logger.error(f"watch session save failed: {type(exc).__name__}")
+        saved = False
+    try:
+        await state["client"].disconnect()
+    except Exception:
+        pass
+    pending_logins.pop(uid, None)
+    return saved
+
+
+async def _qr_login_wait(uid, chat_id):
+    state = pending_logins.get(uid)
+    if not state:
+        return
+    try:
+        await state["qr"].wait()
+    except Exception as exc:
+        name = type(exc).__name__
+        if name == "SessionPasswordNeededError":
+            await app.send_message(chat_id, "🔐 2FA password လိုပါတယ် — `/watchpass <password>` ပို့ပါ။")
+            return
+        await app.send_message(chat_id, "⚠️ QR login မပြီးပါ: " + name + "။ `/watchqr` ပြန်စပါ။")
+        await _login_cleanup(uid)
+        return
+    saved = await _save_watch_session(uid)
+    if saved:
+        await app.send_message(chat_id, "✅ QR login ပြီးပါပြီ။ Session သိမ်းပြီး — `/watchdry` စစ်လို့ရပြီ။")
+    else:
+        await app.send_message(chat_id, "⚠️ Session ရပေမယ့် DB မှာ မသိမ်းနိုင်ပါ။")
+
+
 async def handle_watch_login(message, cmd, arg, uid):
     """Create a fresh watcher session on Render and keep it only in MongoDB."""
     global pending_logins
@@ -888,43 +942,67 @@ async def handle_watch_login(message, cmd, arg, uid):
         await message.reply_text("⚠️ Watcher API credentials မရှိပါ။")
         return
 
-    if cmd == "watchlogin":
-        phone = arg.strip()
-        if not phone:
-            await message.reply_text("📲 `/watchlogin <phone>` ပို့ပါ။")
-            return
-        old = pending_logins.pop(uid, None)
-        if old:
-            try:
-                await old["client"].disconnect()
-            except Exception:
-                pass
+    if cmd in ("watchqr", "watchlogin"):
+        await _login_cleanup(uid)
         try:
             from telethon import TelegramClient
             from telethon.sessions import StringSession
 
             client = TelegramClient(StringSession(), api_id, api_hash)
             await client.connect()
-            sent = await client.send_code_request(phone, force_sms=True)
-            pending_logins[uid] = {
-                "client": client,
-                "phone": phone,
-                "hash": sent.phone_code_hash,
-            }
-            await message.reply_text(
-                "✅ Code ပို့ပြီးပါပြီ။ Telegram app ထဲက **Telegram** service chat မှာရော "
-                "SMS ထဲပါ ကြည့်ပါ။ ရရင် `/watchcode <code>` ပြန်ပို့ပါ။"
-            )
+            if cmd == "watchqr":
+                import io
+                import qrcode
+
+                qr = await client.qr_login()
+                buf = io.BytesIO()
+                qrcode.make(qr.url).save(buf, format="PNG")
+                buf.seek(0)
+                pending_logins[uid] = {
+                    "client": client,
+                    "qr": qr,
+                    "task": None,
+                }
+                await message.reply_photo(
+                    photo=buf,
+                    caption="📱 Telegram → Settings → Devices → Scan QR နဲ့ ဒီ QR ကို scan ပါ။ Scan ပြီးရင် session အသစ် အလိုအလျောက် သိမ်းပေးမယ်။",
+                )
+                state = pending_logins.get(uid)
+                if state:
+                    state["task"] = asyncio.create_task(
+                        _qr_login_wait(uid, message.chat.id)
+                    )
+            else:
+                phone = arg.strip()
+                if not phone:
+                    await client.disconnect()
+                    await message.reply_text("📲 `/watchlogin <phone>` ပို့ပါ။")
+                    return
+                sent = await client.send_code_request(phone, force_sms=True)
+                pending_logins[uid] = {
+                    "client": client,
+                    "phone": phone,
+                    "hash": sent.phone_code_hash,
+                    "task": None,
+                }
+                await message.reply_text(
+                    "✅ Code ပို့ပြီးပါပြီ။ Telegram app ထဲက **Telegram** service chat မှာရော "
+                    "SMS ထဲပါ ကြည့်ပါ။ ရရင် `/watchcode <code>` ပြန်ပို့ပါ။"
+                )
         except Exception as exc:
+            await _login_cleanup(uid)
             await message.reply_text("⚠️ Login စတင်လို့မရပါ: " + type(exc).__name__)
         return
 
     state = pending_logins.get(uid)
     if not state:
-        await message.reply_text("⚠️ အရင် `/watchlogin` မလုပ်ရသေးပါ။")
+        await message.reply_text("⚠️ အရင် `/watchqr` သို့ `/watchlogin` မလုပ်ရသေးပါ။")
         return
 
     if cmd == "watchcode":
+        if "hash" not in state:
+            await message.reply_text("⚠️ QR login ဖြစ်နေတယ် — QR ကို scan ပါ။")
+            return
         code = arg.strip()
         if not code:
             await message.reply_text("⚠️ `/watchcode <code>` ပို့ပါ။")
@@ -937,7 +1015,7 @@ async def handle_watch_login(message, cmd, arg, uid):
             if type(exc).__name__ == "SessionPasswordNeededError":
                 await message.reply_text("🔐 2FA password လိုပါတယ် — `/watchpass <password>` ပို့ပါ။")
             else:
-                await message.reply_text("⚠️ Code မအောင်မြင်ပါ: " + type(exc).__name__ + "။ `/watchlogin <phone>` ပြန်စပါ။")
+                await message.reply_text("⚠️ Code မအောင်မြင်ပါ: " + type(exc).__name__)
             return
     elif cmd == "watchpass":
         try:
@@ -948,17 +1026,15 @@ async def handle_watch_login(message, cmd, arg, uid):
     else:
         return
 
-    try:
-        session = state["client"].session.save()
-        saved = store.set_watch_session(session)
-        await state["client"].disconnect()
-        pending_logins.pop(uid, None)
-        if saved:
-            await message.reply_text("✅ Session အသစ် သိမ်းပြီးပါပြီ။ `/watchdry` စစ်လို့ရပြီ။")
-        else:
-            await message.reply_text("⚠️ Session ရပေမယ့် DB မှာ မသိမ်းနိုင်ပါ။")
-    except Exception as exc:
-        await message.reply_text("⚠️ Session သိမ်းလို့မရပါ: " + type(exc).__name__)
+    task = state.get("task")
+    if task and not task.done():
+        task.cancel()
+    saved = await _save_watch_session(uid)
+    await message.reply_text(
+        "✅ Session အသစ် သိမ်းပြီးပါပြီ။ `/watchdry` စစ်လို့ရပြီ။"
+        if saved
+        else "⚠️ Session ရပေမယ့် DB မှာ မသိမ်းနိုင်ပါ။"
+    )
 
 
 HELP_TEXT = (
@@ -977,7 +1053,8 @@ HELP_TEXT = (
     "🔑 /hash <access_hash> - DB channel access_hash ထည့်ရန်\n"
     "🎬 /watch - ဇာတ်ကားစောင့်ကြည့်စစ်ဆေးမှု ချက်ချင်းလုပ်ရန်\n"
     "🧪 /watchdry - ဘာမှ မပို့ဘဲ ဆုံးဖြတ်ချက်ကိုသာ ကြည့်ရန်\n"
-    "🔐 /watchlogin <phone> - Watcher session အသစ်ထုတ်ရန် (Render ကနေသာ)"
+    "🔐 /watchqr - QR scan ဖြင့် Watcher session အသစ်ထုတ်ရန်\n"
+    "📲 /watchlogin <phone> - SMS code ဖြင့် session ထုတ်ရန်"
 )
 
 
@@ -1212,7 +1289,7 @@ async def dm_router(_, message: Message):
 
     if text.startswith("/"):
         cmd, arg = parse_cmd(text)
-        safe_arg = "[redacted]" if cmd in ("watchlogin", "watchcode", "watchpass") else arg
+        safe_arg = "[redacted]" if cmd in ("watchlogin", "watchcode", "watchpass", "watchqr") else arg
         logger.info(f"dm cmd: /{cmd} arg={safe_arg!r}")
 
         if cmd in ("start", "help"):
@@ -1264,7 +1341,7 @@ async def dm_router(_, message: Message):
         if cmd == "ping":
             await message.reply_text("✅ pong - bot အလုပ်လုပ်နေပါတယ်")
             return
-        if cmd in ("watchlogin", "watchcode", "watchpass"):
+        if cmd in ("watchqr", "watchlogin", "watchcode", "watchpass"):
             uid = message.from_user.id if message.from_user else None
             await handle_watch_login(message, cmd, arg, uid)
             return
