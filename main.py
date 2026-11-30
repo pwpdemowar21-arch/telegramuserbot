@@ -102,8 +102,11 @@ class Store:
                 from pymongo import MongoClient
 
                 self.client = MongoClient(MONGODB_URI, serverSelectionTimeoutMS=5000)
-                db = self.client.get_default_database()
-                if db is None or ("?" not in MONGODB_URI and "/" not in MONGODB_URI.replace("mongodb+srv://", "")):
+                try:
+                    db = self.client.get_default_database()
+                except Exception:
+                    db = None
+                if db is None:
                     db = self.client["movie_filter"]
                 self.movies_col = db["movies"]
                 self.pending_col = db["pending"]

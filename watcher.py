@@ -1170,7 +1170,11 @@ def load_db_session() -> str:
         from pymongo import MongoClient
 
         client = MongoClient(uri, serverSelectionTimeoutMS=5000)
-        db = client.get_default_database() or client["movie_filter"]
+        try:
+            db = client.get_default_database()
+        except Exception:
+            db = None
+        db = db or client["movie_filter"]
         doc = db["watch_session"].find_one({"_id": "main"})
         return str((doc or {}).get("session", "") or "").strip()
     except Exception:
