@@ -60,7 +60,7 @@ SAVED_CHAT = os.environ.get("SAVED_CHAT", "me")
 STATE_FILE = os.environ.get("STATE_FILE", os.path.join(HERE, "movie_watch_state.json"))
 LOG_FILE = os.path.join(HERE, "movie_watch_forwarder.log")
 
-SCAN_LIMIT = int(os.environ.get("SCAN_LIMIT", "200"))
+SCAN_LIMIT = int(os.environ.get("SCAN_LIMIT", "400"))
 try:
     SCAN_AFTER = datetime.strptime(
         os.environ.get("SCAN_AFTER", "2026-11-29"), "%Y-%m-%d"
@@ -70,7 +70,7 @@ except Exception:
 TARGET_SCAN_LIMIT = int(os.environ.get("TARGET_SCAN_LIMIT", "1200"))
 DM_SCAN_LIMIT = int(os.environ.get("DM_SCAN_LIMIT", "400"))
 SAVED_SCAN_LIMIT = int(os.environ.get("SAVED_SCAN_LIMIT", "200"))
-INVITE_SCAN_LIMIT = int(os.environ.get("INVITE_SCAN_LIMIT", "30"))
+INVITE_SCAN_LIMIT = int(os.environ.get("INVITE_SCAN_LIMIT", "80"))
 DELAY = float(os.environ.get("DELAY", "2.0"))
 CONFIRM_TIMEOUT = float(os.environ.get("CONFIRM_TIMEOUT", "420"))
 MAX_SEEN_KEYS = int(os.environ.get("MAX_SEEN_KEYS", "3000"))
@@ -181,10 +181,14 @@ def similar(a: str, b: str) -> bool:
 
 def find_movie_link(caption: str):
     found = LINK_RE.findall(caption or "")
-    if not found:
-        return None
-    cid, mid = found[-1]
-    return int("-100" + cid), int(mid)
+    if found:
+        cid, mid = found[-1]
+        return int("-100" + cid), int(mid)
+    found = USER_LINK_RE.findall(caption or "")
+    if found:
+        username, mid = found[-1]
+        return username, int(mid)
+    return None
 
 
 def find_invite_link(caption: str):
@@ -508,12 +512,12 @@ async def find_video_near(client, channel_id: int, msg_id: int, title: str):
     return ([photo, best] if photo else [best])
 
 
-async def resolve_linked_video(client, channel_id: int, msg_id: int, title: str):
+async def resolve_linked_video(client, channel_id, msg_id: int, title: str):
     """Follow photo-only mirror links until a matching video is found."""
     seen = set()
     entity = channel_id
-    for _ in range(3):
-        pair = (int(channel_id), int(msg_id))
+    for _ in range(4):
+        pair = (str(channel_id), int(msg_id))
         if pair in seen:
             break
         seen.add(pair)
@@ -1081,7 +1085,11 @@ async def scan_once(client, state: State, dry_run: bool) -> None:
         title = getattr(source, "title", label)
         key = str(getattr(source, "id", raw))
         last_id = state.last_id(key)
-        log(f"== {title}: scan id > {last_id}")
+        if SCAN_AFTER:
+            # Date filter is authoritative — rescan the window even if a
+            # previous run advanced last_id past a failed/partial post.
+            last_id = 0
+        log(f"== {title}: scan id > {last_id} (after {SCAN_AFTER.date()})")
 
         groups = await group_messages(client, source, last_id)
         if not groups:
@@ -1098,7 +1106,11 @@ async def scan_once(client, state: State, dry_run: bool) -> None:
 
             if not item:
                 log(f"   SKIP {gid}: {reason}")
-                if not dry_run:
+                permanent = any(
+                    token in reason
+                    for token in ("series", "forwarding disabled", "no title")
+                )
+                if not dry_run and permanent:
                     state.set_last_id(key, gid)
                     skipped_cap = next(
                         (m.message for m in group if getattr(m, "message", "")), ""
