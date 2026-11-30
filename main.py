@@ -905,13 +905,16 @@ async def handle_watch_login(message, cmd, arg, uid):
 
             client = TelegramClient(StringSession(), api_id, api_hash)
             await client.connect()
-            sent = await client.send_code_request(phone)
+            sent = await client.send_code_request(phone, force_sms=True)
             pending_logins[uid] = {
                 "client": client,
                 "phone": phone,
                 "hash": sent.phone_code_hash,
             }
-            await message.reply_text("✅ Code ပို့ပြီးပါပြီ။ `/watchcode <code>` ပြန်ပို့ပါ။")
+            await message.reply_text(
+                "✅ Code ပို့ပြီးပါပြီ။ Telegram app ထဲက **Telegram** service chat မှာရော "
+                "SMS ထဲပါ ကြည့်ပါ။ ရရင် `/watchcode <code>` ပြန်ပို့ပါ။"
+            )
         except Exception as exc:
             await message.reply_text("⚠️ Login စတင်လို့မရပါ: " + type(exc).__name__)
         return
