@@ -1,9 +1,8 @@
 """Movie watcher for @dsu73851_bot.
 
-Watches three source channels at 09:00, 17:00, 21:00 and 22:00 MMT
-(UTC+06:30). Every new movie is handed to @UwinzawnyuntBot in its DM and the
-bot publishes it to its own channels. This module never posts to a channel
-directly.
+Watches the source channels at 13:00 and 21:00 MMT (UTC+06:30). Every new
+movie is handed to @UwinzawnyuntBot in its DM and the bot publishes it to its
+own channels. This module never posts to a channel directly.
 
 Publish flow (copied from movie-reposter, which is proven working):
 
@@ -44,7 +43,7 @@ sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 MMT = timezone(timedelta(hours=6, minutes=30), name="MMT")
-RUN_HOURS = (9, 17, 21, 22)
+RUN_HOURS = (13, 21)
 
 SOURCES = [
     s.strip()
@@ -822,6 +821,33 @@ def in_index(index, title_key: str, sigs) -> bool:
     return any(similar(key, title_key) for key in titles)
 
 
+async def channel_has(client, peer, title_key: str, sigs) -> bool:
+    """Read the newest channel posts one more time, right before posting.
+
+    The big index is read once when the scan starts; a scan of many movies can
+    take minutes, so this catches a post that appeared in the meantime and
+    prevents a duplicate upload to the user's channel.
+    """
+    try:
+        msgs = await client.get_messages(peer, limit=80)
+    except Exception as exc:
+        log("ချန်နယ် ထပ်စစ်လို့မရပါ: " + safe_err(exc))
+        return False
+    known = set(sigs or [])
+    for msg in msgs or []:
+        if not msg:
+            continue
+        sig = file_sig(msg)
+        if sig and sig in known:
+            return True
+        key = match_key(getattr(msg, "message", ""))
+        if not key:
+            continue
+        if key == title_key or similar(key, title_key):
+            return True
+    return False
+
+
 async def load_confirmed_dm_index(client, peer, limit: int):
     """Only count bot-DM captions that ended with a success confirmation.
 
@@ -1254,7 +1280,7 @@ async def scan_once(client, state: State, dry_run: bool) -> None:
     log("target bot: @" + str(getattr(bot, "username", TARGET_BOT)))
 
     try:
-        await client.get_entity(TARGET_CHANNEL)
+        target_entity = await client.get_entity(TARGET_CHANNEL)
         log("duplicate check (read-only): @" + str(TARGET_CHANNEL).lstrip("@"))
     except Exception as exc:
         log("target channel စစ်လို့မရပါ — မတင်တော့ဘူး: " + safe_err(exc))
@@ -1391,9 +1417,32 @@ async def scan_once(client, state: State, dry_run: bool) -> None:
                         continue
                     log("   HomieTV match မရ — source ပုံ/ဇာတ်ညွှန်း သုံးမယ်")
 
+            final_key = match_key(item["title"])
+            if final_key and final_key != item["title_key"]:
+                keys.add(final_key)
+                if (
+                    state.seen(final_key)
+                    or final_key in saved_titles
+                    or in_index(target_index, final_key, item["sigs"])
+                    or in_index(dm_index, final_key, item["sigs"])
+                ):
+                    log(f"   SKIP {gid}: ချန်နယ်/DM မှာ တင်ပြီးသား (title match)")
+                    if not dry_run:
+                        state.set_last_id(key, gid)
+                        state.mark(keys)
+                    continue
+                item["title_key"] = final_key
+
             log(f"   FOUND {gid}: {item['title_key'][:60]} | videos={len(item['video_ids'])}")
             if dry_run:
                 log("   DRY-RUN — ဘာမှ မပို့ပါ")
+                continue
+
+            if await channel_has(client, target_entity, item["title_key"], item["sigs"]):
+                log(f"   SKIP {gid}: ချန်နယ်မှာ ခုလေးတင် တင်ထားတာ တွေ့တယ်")
+                state.set_last_id(key, gid)
+                state.mark(keys)
+                state.save()
                 continue
 
             ok, published, reply = await publish_item(client, bot, item)
