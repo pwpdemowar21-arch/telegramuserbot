@@ -58,7 +58,9 @@ TARGET_BOT = os.environ.get("TARGET_BOT", "@UwinzawnyuntBot")
 TARGET_CHANNEL = os.environ.get("TARGET_CHANNEL", "@wznmoviescollector")
 SAVED_CHAT = os.environ.get("SAVED_CHAT", "me")
 
-STATE_FILE = os.environ.get("STATE_FILE", os.path.join(HERE, "movie_watch_state.json"))
+STATE_FILE = os.environ.get(
+    "STATE_FILE", os.path.join(HERE, "movie_watch_state_v2.json")
+)
 LOG_FILE = os.path.join(HERE, "movie_watch_forwarder.log")
 
 SCAN_LIMIT = int(os.environ.get("SCAN_LIMIT", "400"))
@@ -160,6 +162,33 @@ SERIES_PATTERNS = (
     r"ဆီရီးဇ်",
     r"^\s*တွဲ\s*\d+",
 )
+
+
+# Casino / gambling / promo posts that must never be forwarded as movies.
+AD_MARKERS = (
+    "mmkbet",
+    "mmk999",
+    "ဂိမ်းအကောင့်",
+    "ဂိမ်းဆိုဒ်",
+    "ဘောနပ်",
+    "ငွေသွင်း",
+    "ငွေထုတ်",
+    "ရှုးကြေး",
+    "စိတ်ကြိုက်ဆော့",
+    "ကစားကြ",
+    "ကက်စီနို",
+    "casino",
+    "darkvibe",
+    "ဝက်ဘ်ဆိုဒ်",
+    "ကြော်ငြာ",
+)
+
+
+def is_ad_text(text: str) -> bool:
+    low = (text or "").lower()
+    if not low:
+        return False
+    return any(marker in low for marker in AD_MARKERS)
 
 
 BURMESE_DIGITS = str.maketrans("၀၁၂၃၄၅၆၇၈၉", "0123456789")
@@ -335,6 +364,37 @@ def caption_title(caption: str) -> str:
     if slug and (not candidates or "homietv.com" in candidates[0].lower()):
         return slug
     return candidates[0] if candidates else slug
+
+
+FILE_NOISE_RE = re.compile(
+    r"\b(?:480p|540p|576p|720p|1080p|2160p|4k|8k|hdrip|web-?dl|webrip|"
+    r"bluray|blu-ray|brrip|bdrip|dvdrip|hdcam|camrip|hdts|hdrip|predvd|"
+    r"x264|x265|h264|h265|hevc|avc|aac|ac3|ddp?5[ .]1|dd5[ .]1|truehd|"
+    r"hq|edit|nf|amzn|dsnp|hmax|hotstar|zee5|sonyliv|"
+    r"hindi|tamil|telugu|malayalam|kannada|bengali|punjabi|"
+    r"dual[\s-]?audio|multi[\s-]?audio|dubbed|esub|msub)\b",
+    re.I,
+)
+
+
+def video_file_name(msg) -> str:
+    doc = getattr(getattr(msg, "media", None), "document", None)
+    for attr in getattr(doc, "attributes", []) or []:
+        name = getattr(attr, "file_name", None)
+        if name:
+            return str(name)
+    return ""
+
+
+def title_from_filename(name: str) -> str:
+    base = os.path.splitext(name or "")[0]
+    base = re.sub(r"[._]+", " ", base)
+    base = re.sub(r"\[[^\]]*\]", " ", base)
+    base = re.sub(r"\([^)]*\)", " ", base)
+    base = re.sub(r"\b(?:19|20)\d{2}\b", " ", base)
+    base = FILE_NOISE_RE.sub(" ", base)
+    base = re.sub(r"[^\w\u1000-\u109F]+", " ", base, flags=re.UNICODE)
+    return re.sub(r"\s+", " ", base).strip()
 
 
 def clean_synopsis(text: str, title: str = "") -> str:
@@ -588,11 +648,21 @@ async def build_item(client, label: str, source_entity, group):
         "",
     )
     display = caption_title(caption).strip()
+    if needs_homie(label) and (not display or re.fullmatch(r"[\d\s]+", display)):
+        # Video-only channels (e.g. @bcm12345678) caption the post with a
+        # number only; the movie name lives in the document filename.
+        for member in group:
+            guess = title_from_filename(video_file_name(member))
+            if guess:
+                display = guess
+                break
     title_key = match_key(display) or match_key(caption)
     if not title_key:
         return None, "no title"
     if is_series(display) or is_series(caption):
         return None, "series — @UwinzawnyuntBot ဆီ မပို့ဘူး"
+    if is_ad_text(caption):
+        return None, "ကြော်ငြာ/ဂိမ်း post — မပို့ဘူး"
 
     post_entity = source_entity
     post_messages = group
@@ -752,6 +822,47 @@ def in_index(index, title_key: str, sigs) -> bool:
     return any(similar(key, title_key) for key in titles)
 
 
+async def load_confirmed_dm_index(client, peer, limit: int):
+    """Only count bot-DM captions that ended with a success confirmation.
+
+    Failed attempts leave the caption in the DM forever, so treating every
+    caption as "already posted" caused real movies to be skipped.  A caption
+    now counts only when the bot later replies "ဖန်တီးပြီးပါပြီ", and any
+    /newpost or /cancel resets the pending captions.
+    """
+    titles, sigs = set(), set()
+    try:
+        msgs = await client.get_messages(peer, limit=limit)
+    except Exception as exc:
+        log("bot DM duplicate index မရပါ: " + safe_err(exc))
+        return titles, sigs
+    rows = [m for m in (msgs or []) if m]
+    rows.reverse()  # chronological
+    pending = []
+    for msg in rows:
+        text = getattr(msg, "message", "") or ""
+        stripped = text.strip()
+        if stripped.startswith("/newpost") or stripped.startswith("/cancel"):
+            pending = []
+            continue
+        if "ဖန်တီးပြီးပါပြီ" in text:
+            for key, sig in pending:
+                if key:
+                    titles.add(key)
+                if sig:
+                    sigs.add(sig)
+            pending = []
+            continue
+        if "မအောင်မြင်" in text or "ချန်နယ်ထဲ မတင်နိုင်" in text:
+            pending = []
+            continue
+        key = match_key(text)
+        if key:
+            pending.append((key, file_sig(msg)))
+    log("bot DM confirmed index: " + str(len(titles)) + " titles, " + str(len(sigs)) + " files")
+    return titles, sigs
+
+
 async def saved_movie_titles(client, limit: int = SAVED_SCAN_LIMIT) -> set:
     titles = set()
     try:
@@ -778,13 +889,17 @@ async def saved_movie_titles(client, limit: int = SAVED_SCAN_LIMIT) -> set:
 
 HTTP_UA = {"User-Agent": "Mozilla/5.0"}
 _HOMIE_CATALOG = {"at": 0.0, "items": []}
+_HOMIE_DETAILS = {}
 
 
 def fetch_page_text(url: str) -> str:
-    candidates = (url, JINA_PREFIX + url, JINA_PREFIX + url)
+    # homietv.com blocks/times out from the server, so try the Jina reader
+    # proxy first (a 25s dead connect attempt per fetch was the main reason
+    # a full scan could not finish in 10 minutes).
+    candidates = (JINA_PREFIX + url, url)
     for candidate in candidates:
         try:
-            res = requests.get(candidate, timeout=25, headers=HTTP_UA)
+            res = requests.get(candidate, timeout=20, headers=HTTP_UA)
             if res.status_code == 200 and len(res.text) > 500:
                 return res.text
         except Exception:
@@ -841,9 +956,12 @@ async def homietv_catalog():
         return cached
     items = []
     failed = 0
-    for page, url in enumerate(HOMIE_LIST_URLS, 1):
-        text = await asyncio.to_thread(fetch_page_text, url)
-        if not text:
+    texts = await asyncio.gather(
+        *(asyncio.to_thread(fetch_page_text, url) for url in HOMIE_LIST_URLS),
+        return_exceptions=True,
+    )
+    for page, text in enumerate(texts, 1):
+        if not isinstance(text, str) or not text:
             failed += 1
             log("HomieTV page " + str(page) + " မရပါ")
             continue
@@ -872,6 +990,9 @@ async def homietv_movie(title: str):
     best = max(items, key=lambda item: homie_score(title, item["title"]))
     if homie_score(title, best["title"]) < 0.62:
         return None
+    cached = _HOMIE_DETAILS.get(best["url"])
+    if cached is not None and time.time() - cached["at"] < HOMIE_CACHE_SECONDS:
+        return cached["data"]
     text = await asyncio.to_thread(fetch_page_text, best["url"])
     if not text:
         return None
@@ -899,13 +1020,39 @@ async def homietv_movie(title: str):
     synopsis = clean_synopsis("\n".join(lines), title)
     if len(synopsis) < 40:
         return None
-    return {
+    data = {
         "title": best["title"],
         "url": best["url"],
         "image": best["image"],
         "proxy_image": best["proxy_image"],
         "synopsis": synopsis,
     }
+    _HOMIE_DETAILS[best["url"]] = {"at": time.time(), "data": data}
+    return data
+
+
+async def prefetch_homie(titles) -> None:
+    """Warm the detail cache for several movies in parallel.
+
+    Each detail page costs one slow HTTP fetch; doing them concurrently
+    keeps a rescan of ~10 movies inside the 10-minute limit.
+    """
+    unique = [t for t in dict.fromkeys(titles) if t]
+    if not unique:
+        return
+    if not await homietv_catalog():
+        return
+    sem = asyncio.Semaphore(5)
+
+    async def one(title):
+        async with sem:
+            try:
+                await homietv_movie(title)
+            except Exception:
+                pass
+
+    await asyncio.gather(*(one(t) for t in unique))
+    log("HomieTV prefetch: " + str(len(unique)) + " titles")
 
 
 async def homietv_lookup(title: str) -> str:
@@ -1115,7 +1262,7 @@ async def scan_once(client, state: State, dry_run: bool) -> None:
 
     saved_titles = await saved_movie_titles(client)
     target_index = await load_index(client, TARGET_CHANNEL, TARGET_SCAN_LIMIT)
-    dm_index = await load_index(client, bot, DM_SCAN_LIMIT)
+    dm_index = await load_confirmed_dm_index(client, bot, DM_SCAN_LIMIT)
 
     for raw in SOURCES:
         label = raw
@@ -1139,9 +1286,48 @@ async def scan_once(client, state: State, dry_run: bool) -> None:
             log("   အသစ်မရှိပါ")
             continue
 
+        if needs_homie(label):
+            # Warm HomieTV in parallel for the movies that survive the cheap
+            # duplicate check, so the per-movie detail fetch is not paid
+            # one-by-one in the loop below.
+            warm = []
+            for group in groups:
+                cap = next(
+                    (m.message for m in group if getattr(m, "message", "")), ""
+                )
+                display = caption_title(cap).strip()
+                wk = match_key(display)
+                if not wk:
+                    continue
+                if (
+                    state.seen(wk)
+                    or wk in saved_titles
+                    or wk in target_index[0]
+                    or wk in dm_index[0]
+                ):
+                    continue
+                warm.append(display)
+            if warm:
+                await prefetch_homie(warm[:15])
+
         for group in groups:
-            item, reason = await build_item(client, label, source, group)
             gid = max(m.id for m in group)
+            quick_cap = next(
+                (m.message for m in group if getattr(m, "message", "")), ""
+            )
+            quick_key = match_key(caption_title(quick_cap))
+            if quick_key and (
+                state.seen(quick_key)
+                or quick_key in saved_titles
+                or quick_key in target_index[0]
+                or quick_key in dm_index[0]
+            ):
+                log(f"   SKIP {gid}: ပြီးသား (quick)")
+                if not dry_run:
+                    state.set_last_id(key, gid)
+                continue
+
+            item, reason = await build_item(client, label, source, group)
             keys = set()
             if item:
                 keys.add(item["title_key"])
@@ -1151,7 +1337,7 @@ async def scan_once(client, state: State, dry_run: bool) -> None:
                 log(f"   SKIP {gid}: {reason}")
                 permanent = any(
                     token in reason
-                    for token in ("series", "forwarding disabled", "no title")
+                    for token in ("series", "forwarding disabled", "no title", "ကြော်ငြာ")
                 )
                 if not dry_run and permanent:
                     state.set_last_id(key, gid)
@@ -1198,6 +1384,11 @@ async def scan_once(client, state: State, dry_run: bool) -> None:
                     log("   HomieTV poster + synopsis: " + homie["title"][:60])
                 else:
                     item["need_homie"] = False
+                    if not item.get("poster_id") and not item.get("poster_url"):
+                        log(f"   SKIP {gid}: ပိုစတာမရှိ — Bot ဆီ မပို့ဘူး")
+                        if not dry_run:
+                            state.set_last_id(key, gid)
+                        continue
                     log("   HomieTV match မရ — source ပုံ/ဇာတ်ညွှန်း သုံးမယ်")
 
             log(f"   FOUND {gid}: {item['title_key'][:60]} | videos={len(item['video_ids'])}")
