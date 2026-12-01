@@ -49,7 +49,8 @@ RUN_HOURS = (9, 17, 21, 22)
 SOURCES = [
     s.strip()
     for s in os.environ.get(
-        "WATCH_SOURCES", "@kcsyoteshin001,@mwmainchannel007,@HomieTVkmovies9"
+        "WATCH_SOURCES",
+        "@kcsyoteshin001,@mwmainchannel007,@HomieTVkmovies9,@bcm12345678",
     ).split(",")
     if s.strip()
 ]
@@ -80,7 +81,9 @@ HOMIE_LIST_URLS = tuple(
 )
 HOMIE_SOURCES = [
     s.strip().lower()
-    for s in os.environ.get("HOMIE_SOURCES", "@mwmainchannel007").split(",")
+    for s in os.environ.get(
+        "HOMIE_SOURCES", "@mwmainchannel007,@bcm12345678"
+    ).split(",")
     if s.strip()
 ]
 
@@ -173,11 +176,37 @@ def norm_title(text: str) -> str:
     return re.sub(r"\s+", " ", first).strip().lower()
 
 
+def title_core(text: str) -> str:
+    """Title only: drop release year and trailing genre/metadata."""
+    s = norm_title(text)
+    s = re.sub(r"\b(?:19|20)\d{2}\b.*$", "", s).strip()
+    return s
+
+
+def match_key(text: str) -> str:
+    """Compact, year-free key so letter-spaced and normal titles compare equal."""
+    return re.sub(r"\s+", "", title_core(text))
+
+
+def homie_display_title(text: str) -> str:
+    """Clean catalogue title for posting: drop year and genre metadata."""
+    cleaned = re.sub(r"\s*\b(?:19|20)\d{2}\b.*$", "", text or "").strip()
+    return cleaned or (text or "").strip()
+
+
 def similar(a: str, b: str) -> bool:
     if not a or not b:
         return False
     if a == b:
         return True
+    ka, kb = match_key(a), match_key(b)
+    if ka and kb:
+        if ka == kb:
+            return True
+        if min(len(ka), len(kb)) >= 5 and (ka in kb or kb in ka):
+            return True
+        if difflib.SequenceMatcher(None, ka, kb).ratio() >= 0.90:
+            return True
     compact_a = "".join(a.split())
     compact_b = "".join(b.split())
     if compact_a and compact_b:
@@ -559,7 +588,7 @@ async def build_item(client, label: str, source_entity, group):
         "",
     )
     display = caption_title(caption).strip()
-    title_key = norm_title(display) or norm_title(caption)
+    title_key = match_key(display) or match_key(caption)
     if not title_key:
         return None, "no title"
     if is_series(display) or is_series(caption):
@@ -624,7 +653,7 @@ async def build_item(client, label: str, source_entity, group):
         poster_entity = post_entity
         resolved = True
 
-    if not resolved and needs_homie(label):
+    if not resolved and needs_homie(label) and not direct_videos:
         return None, tme_error or "no movie link"
 
     linked_caption = next(
@@ -638,7 +667,7 @@ async def build_item(client, label: str, source_entity, group):
     if linked_caption and linked_caption != caption and (needs_homie(label) or marker):
         caption = linked_caption
         display = caption_title(caption).strip()
-        title_key = norm_title(display) or norm_title(caption)
+        title_key = match_key(display) or match_key(caption)
         if not title_key:
             return None, "no title"
         if is_series(display) or is_series(caption):
@@ -657,13 +686,17 @@ async def build_item(client, label: str, source_entity, group):
     poster_id = 0
     synopsis = clean_synopsis(caption, display)
     need_homie = needs_homie(label)
-
-    if need_homie:
-        poster_entity = None
+    poster = best_photo(post_messages)
+    if poster is not None:
+        poster_entity = post_entity
     else:
-        poster = best_photo(post_messages) or best_photo(group)
-        if poster is None:
+        poster = best_photo(group)
+        poster_entity = source_entity
+    if poster is None:
+        if not need_homie:
             return None, "no clear photo"
+        poster_id = 0
+    else:
         poster_id = poster.id
 
     return {
@@ -700,7 +733,7 @@ async def load_index(client, peer, limit: int):
     for msg in msgs or []:
         if not msg:
             continue
-        key = norm_title(getattr(msg, "message", ""))
+        key = match_key(getattr(msg, "message", ""))
         if key:
             titles.add(key)
         sig = file_sig(msg)
@@ -732,7 +765,7 @@ async def saved_movie_titles(client, limit: int = SAVED_SCAN_LIMIT) -> set:
             continue
         for line in text.splitlines():
             if line.strip().startswith("ဇာတ်ကား:"):
-                key = norm_title(line.split(":", 1)[1].strip())
+                key = match_key(line.split(":", 1)[1].strip())
                 if key:
                     titles.add(key)
                 break
@@ -823,8 +856,8 @@ async def homietv_catalog():
 
 
 def homie_score(title: str, candidate: str) -> float:
-    want = compact_key(title)
-    got = compact_key(candidate)
+    want = match_key(title)
+    got = match_key(candidate)
     if not want or not got:
         return 0.0
     return difflib.SequenceMatcher(None, want, got).ratio()
@@ -1125,7 +1158,7 @@ async def scan_once(client, state: State, dry_run: bool) -> None:
                     skipped_cap = next(
                         (m.message for m in group if getattr(m, "message", "")), ""
                     )
-                    state.mark([norm_title(caption_title(skipped_cap))])
+                    state.mark([match_key(caption_title(skipped_cap))])
                 continue
 
             if state.seen(item["title_key"]) or any(state.seen(s) for s in item["sigs"]):
@@ -1157,13 +1190,15 @@ async def scan_once(client, state: State, dry_run: bool) -> None:
 
             if item.get("need_homie"):
                 homie = await homietv_movie(item["title"])
-                if not homie:
-                    log(f"   SKIP {gid}: HomieTV ပုံ/ဇာတ်ညွှန်း မရပါ — last_id မရွှေ့ဘူး")
-                    continue
-                item["poster_url"] = homie["image"]
-                item["poster_proxy"] = homie["proxy_image"]
-                item["synopsis"] = homie["synopsis"]
-                log("   HomieTV poster + synopsis: " + homie["title"][:60])
+                if homie:
+                    item["title"] = homie_display_title(homie["title"])
+                    item["poster_url"] = homie["image"]
+                    item["poster_proxy"] = homie["proxy_image"]
+                    item["synopsis"] = homie["synopsis"]
+                    log("   HomieTV poster + synopsis: " + homie["title"][:60])
+                else:
+                    item["need_homie"] = False
+                    log("   HomieTV match မရ — source ပုံ/ဇာတ်ညွှန်း သုံးမယ်")
 
             log(f"   FOUND {gid}: {item['title_key'][:60]} | videos={len(item['video_ids'])}")
             if dry_run:
