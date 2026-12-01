@@ -76,8 +76,18 @@ CONFIRM_TIMEOUT = float(os.environ.get("CONFIRM_TIMEOUT", "420"))
 MAX_SEEN_KEYS = int(os.environ.get("MAX_SEEN_KEYS", "3000"))
 TMDB_API_KEY = os.environ.get("TMDB_API_KEY", "").strip()
 HOMIE_LIST_URLS = tuple(
-    "https://www.homietv.com/movies/pages/%d" % n for n in (1, 2, 3)
+    "https://www.homietv.com/movies/pages/%d" % n for n in (1, 2, 3, 4)
 )
+HOMIE_SOURCES = [
+    s.strip().lower()
+    for s in os.environ.get("HOMIE_SOURCES", "@mwmainchannel007").split(",")
+    if s.strip()
+]
+
+
+def needs_homie(label: str) -> bool:
+    low = (label or "").lower().lstrip("@")
+    return any(low == s.lstrip("@") or s.lstrip("@") in low for s in HOMIE_SOURCES)
 JINA_PREFIX = "https://r.jina.ai/"
 HOMIE_CACHE_SECONDS = float(os.environ.get("HOMIE_CACHE_SECONDS", "1800"))
 
@@ -566,7 +576,7 @@ async def build_item(client, label: str, source_entity, group):
 
     resolved = False
     tme_error = ""
-    if tme_link and ("mwmain" in label.lower() or marker or not direct_videos):
+    if tme_link and (needs_homie(label) or marker or not direct_videos):
         channel_id, msg_id = tme_link
         try:
             fetched = await client.get_messages(channel_id, ids=[msg_id])
@@ -614,7 +624,7 @@ async def build_item(client, label: str, source_entity, group):
         poster_entity = post_entity
         resolved = True
 
-    if not resolved and "mwmain" in label.lower():
+    if not resolved and needs_homie(label):
         return None, tme_error or "no movie link"
 
     linked_caption = next(
@@ -625,7 +635,7 @@ async def build_item(client, label: str, source_entity, group):
         (m.message for m in post_messages if getattr(m, "message", "") and m.message.strip()),
         "",
     )
-    if linked_caption and linked_caption != caption and ("mwmain" in label.lower() or marker):
+    if linked_caption and linked_caption != caption and (needs_homie(label) or marker):
         caption = linked_caption
         display = caption_title(caption).strip()
         title_key = norm_title(display) or norm_title(caption)
@@ -646,7 +656,7 @@ async def build_item(client, label: str, source_entity, group):
     poster_proxy = ""
     poster_id = 0
     synopsis = clean_synopsis(caption, display)
-    need_homie = "mwmain" in label.lower()
+    need_homie = needs_homie(label)
 
     if need_homie:
         poster_entity = None
