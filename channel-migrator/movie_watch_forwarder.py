@@ -396,6 +396,17 @@ def title_from_filename(name: str) -> str:
     return re.sub(r"\s+", " ", base).strip()
 
 
+def movie_file_title(messages) -> str:
+    """Use the movie file name (deep caption) as the canonical title."""
+    for msg in messages or []:
+        if not is_video_msg(msg):
+            continue
+        guess = title_from_filename(video_file_name(msg))
+        if guess and not re.fullmatch(r"[\d\s]+", guess):
+            return guess
+    return ""
+
+
 def clean_synopsis(text: str, title: str = "") -> str:
     """Keep Burmese synopsis lines; drop links, title echo and separator junk."""
     lines = []
@@ -646,15 +657,14 @@ async def build_item(client, label: str, source_entity, group):
         (m.message for m in group if getattr(m, "message", "") and m.message.strip()),
         "",
     )
-    display = caption_title(caption).strip()
-    if needs_homie(label) and (not display or re.fullmatch(r"[\d\s]+", display)):
+    source_caption = caption
+    source_display = caption_title(caption).strip()
+    display = source_display
+    file_display = movie_file_title(group)
+    if needs_homie(label) and file_display:
         # Video-only channels (e.g. @bcm12345678) caption the post with a
         # number only; the movie name lives in the document filename.
-        for member in group:
-            guess = title_from_filename(video_file_name(member))
-            if guess:
-                display = guess
-                break
+        display = file_display
     title_key = match_key(display) or match_key(caption)
     if not title_key:
         return None, "no title"
@@ -742,6 +752,17 @@ async def build_item(client, label: str, source_entity, group):
         if is_series(display) or is_series(caption):
             return None, "series — @UwinzawnyuntBot ဆီ မပို့ဘူး"
 
+    file_display = movie_file_title(post_messages) or movie_file_title(group)
+    if needs_homie(label) and file_display:
+        # Deep caption (the movie file name) is the reliable English title:
+        # mwmain posts use localized captions, which do not match HomieTV.
+        display = file_display
+        title_key = match_key(display) or match_key(caption)
+        if not title_key:
+            return None, "no title"
+        if is_series(display) or is_series(caption):
+            return None, "series — @UwinzawnyuntBot ဆီ မပို့ဘူး"
+
     videos = movie_messages(post_messages)
     if not videos:
         return None, "no movie file"
@@ -754,7 +775,16 @@ async def build_item(client, label: str, source_entity, group):
     poster_proxy = ""
     poster_id = 0
     synopsis = clean_synopsis(caption, display)
+    if not synopsis and source_caption and source_caption != caption:
+        # The linked video caption is often only the localized title; keep
+        # the original source synopsis as a fallback when HomieTV has no match.
+        synopsis = clean_synopsis(source_caption, source_display)
     need_homie = needs_homie(label)
+    alias_keys = []
+    for value in (display, file_display, source_display, source_caption, caption):
+        key_value = match_key(value)
+        if key_value and key_value != title_key and key_value not in alias_keys:
+            alias_keys.append(key_value)
     poster = best_photo(post_messages)
     if poster is not None:
         poster_entity = post_entity
@@ -773,6 +803,8 @@ async def build_item(client, label: str, source_entity, group):
         "title": display[:4000],
         "synopsis": synopsis,
         "title_key": title_key,
+        "alias_keys": alias_keys,
+        "homie_title": file_display or display,
         "watch_link": telegram_link(source_entity, watch_id),
         "post_link": telegram_link(post_entity, post_id),
         "post_entity": post_entity,
@@ -812,6 +844,12 @@ async def load_index(client, peer, limit: int):
     return titles, sigs
 
 
+def item_title_keys(item) -> list:
+    keys = [item.get("title_key")]
+    keys.extend(item.get("alias_keys") or [])
+    return [key for key in dict.fromkeys(keys) if key]
+
+
 def in_index(index, title_key: str, sigs) -> bool:
     titles, known_sigs = index
     if any(sig in known_sigs for sig in sigs):
@@ -821,7 +859,7 @@ def in_index(index, title_key: str, sigs) -> bool:
     return any(similar(key, title_key) for key in titles)
 
 
-async def channel_has(client, peer, title_key: str, sigs) -> bool:
+async def channel_has(client, peer, title_keys, sigs) -> bool:
     """Read the newest channel posts one more time, right before posting.
 
     The big index is read once when the scan starts; a scan of many movies can
@@ -834,6 +872,7 @@ async def channel_has(client, peer, title_key: str, sigs) -> bool:
         log("ချန်နယ် ထပ်စစ်လို့မရပါ: " + safe_err(exc))
         return False
     known = set(sigs or [])
+    wanted = [title_keys] if isinstance(title_keys, str) else list(title_keys or [])
     for msg in msgs or []:
         if not msg:
             continue
@@ -843,7 +882,7 @@ async def channel_has(client, peer, title_key: str, sigs) -> bool:
         key = match_key(getattr(msg, "message", ""))
         if not key:
             continue
-        if key == title_key or similar(key, title_key):
+        if any(key == want or similar(key, want) for want in wanted if want):
             return True
     return False
 
@@ -1373,8 +1412,10 @@ async def scan_once(client, state: State, dry_run: bool) -> None:
 
             item, reason = await build_item(client, label, source, group)
             keys = set()
+            title_keys = []
             if item:
-                keys.add(item["title_key"])
+                title_keys = item_title_keys(item)
+                keys.update(title_keys)
                 keys.update(item["sigs"])
 
             if not item:
@@ -1391,27 +1432,27 @@ async def scan_once(client, state: State, dry_run: bool) -> None:
                     state.mark([match_key(caption_title(skipped_cap))])
                 continue
 
-            if state.seen(item["title_key"]) or any(state.seen(s) for s in item["sigs"]):
+            if any(state.seen(k) for k in title_keys) or any(state.seen(s) for s in item["sigs"]):
                 log(f"   SKIP {gid}: local state မှာ ပြီးပြီး")
                 if not dry_run:
                     state.set_last_id(key, gid)
                     state.mark(keys)
                 continue
 
-            if item["title_key"] in saved_titles:
+            if any(k in saved_titles for k in title_keys):
                 log(f"   SKIP {gid}: Saved Messages မှာ ပို့ပြီးသား")
                 if not dry_run:
                     state.set_last_id(key, gid)
                     state.mark(keys)
                 continue
 
-            if in_index(target_index, item["title_key"], item["sigs"]):
+            if any(in_index(target_index, k, item["sigs"]) for k in title_keys):
                 log(f"   SKIP {gid}: ချန်နယ်မှာ တင်ထားပီးသား")
                 if not dry_run:
                     state.set_last_id(key, gid)
                     state.mark(keys)
                 continue
-            if in_index(dm_index, item["title_key"], item["sigs"]):
+            if any(in_index(dm_index, k, item["sigs"]) for k in title_keys):
                 log(f"   SKIP {gid}: bot DM မှာ ပို့ပြီးသား")
                 if not dry_run:
                     state.set_last_id(key, gid)
@@ -1419,7 +1460,7 @@ async def scan_once(client, state: State, dry_run: bool) -> None:
                 continue
 
             if item.get("need_homie"):
-                homie = await homietv_movie(item["title"])
+                homie = await homietv_movie(item.get("homie_title") or item["title"])
                 if homie:
                     item["title"] = homie_display_title(homie["title"])
                     item["poster_url"] = homie["image"]
@@ -1436,13 +1477,15 @@ async def scan_once(client, state: State, dry_run: bool) -> None:
                     log("   HomieTV match မရ — source ပုံ/ဇာတ်ညွှန်း သုံးမယ်")
 
             final_key = match_key(item["title"])
-            if final_key and final_key != item["title_key"]:
-                keys.add(final_key)
+            if final_key:
+                if final_key not in title_keys:
+                    title_keys.append(final_key)
+                    keys.add(final_key)
                 if (
-                    state.seen(final_key)
-                    or final_key in saved_titles
-                    or in_index(target_index, final_key, item["sigs"])
-                    or in_index(dm_index, final_key, item["sigs"])
+                    any(state.seen(k) for k in title_keys)
+                    or any(k in saved_titles for k in title_keys)
+                    or any(in_index(target_index, k, item["sigs"]) for k in title_keys)
+                    or any(in_index(dm_index, k, item["sigs"]) for k in title_keys)
                 ):
                     log(f"   SKIP {gid}: ချန်နယ်/DM မှာ တင်ပြီးသား (title match)")
                     if not dry_run:
@@ -1456,7 +1499,7 @@ async def scan_once(client, state: State, dry_run: bool) -> None:
                 log("   DRY-RUN — ဘာမှ မပို့ပါ")
                 continue
 
-            if await channel_has(client, target_entity, item["title_key"], item["sigs"]):
+            if await channel_has(client, target_entity, title_keys, item["sigs"]):
                 log(f"   SKIP {gid}: ချန်နယ်မှာ ခုလေးတင် တင်ထားတာ တွေ့တယ်")
                 state.set_last_id(key, gid)
                 state.mark(keys)
