@@ -1104,6 +1104,24 @@ def download_image(image_url: str, proxy_url: str = "") -> bytes:
     raise RuntimeError("image download failed")
 
 
+def photo_upload(data: bytes):
+    """Name the bytes so Telethon uploads a photo instead of an unknown file."""
+    name = "poster.png" if data.startswith(b"\x89PNG\r\n\x1a\n") else "poster.jpg"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        try:
+            from PIL import Image
+            with Image.open(io.BytesIO(data)) as img:
+                out = io.BytesIO()
+                img.convert("RGB").save(out, "JPEG", quality=92)
+                data = out.getvalue()
+            name = "poster.jpg"
+        except Exception:
+            pass
+    buf = io.BytesIO(data)
+    buf.name = name
+    return buf
+
+
 async def tmdb_lookup(title: str) -> str:
     if not TMDB_API_KEY or not title:
         return ""
@@ -1242,7 +1260,7 @@ async def publish_item(client, bot, item):
                 return False, "", "poster image failed: " + safe_err(exc)
             await retry(
                 lambda data=poster_data: client.send_file(
-                    bot, io.BytesIO(data), allow_cache=False
+                    bot, photo_upload(data), allow_cache=False
                 )
             )
         else:
