@@ -648,13 +648,20 @@ async def find_movie_group_in_channel(client, entity, limit: int = 30, title: st
         score = 0.0
         if title:
             want = compact_key(title)
-            got = compact_key(group_title(group))
+            # Invite-linked channels often have no caption at all; fall back
+            # to the document file name so the movie can still be matched.
+            got = compact_key(group_title(group)) or compact_key(
+                movie_file_title(group)
+            )
             if want:
-                if not got:
-                    continue
-                score = difflib.SequenceMatcher(None, want, got).ratio()
-                if score < 0.62:
-                    continue
+                if got:
+                    score = difflib.SequenceMatcher(None, want, got).ratio()
+                    if score < 0.62:
+                        continue
+                else:
+                    # No caption and no usable file name: keep it as a weak
+                    # candidate instead of dropping the post outright.
+                    score = 0.0
         candidates.append((score, group))
     if not candidates:
         return None
