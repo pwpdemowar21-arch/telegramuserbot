@@ -562,6 +562,76 @@ def compact_key(text: str) -> str:
     return re.sub(r"\s+", "", norm_title(text))
 
 
+RESOLUTION_TOKENS = (
+    ("2160p", 5),
+    ("4k", 5),
+    ("1440p", 4),
+    ("1080p", 3),
+    ("720p", 2),
+    ("576p", 1),
+    ("540p", 1),
+    ("480p", 1),
+    ("360p", 0),
+)
+
+
+def resolution_rank(msg) -> int:
+    """Higher is better; 1080p outranks 720p."""
+    text = (video_file_name(msg) + " " + (getattr(msg, "message", "") or "")).lower()
+    for token, rank in RESOLUTION_TOKENS:
+        if re.search(r"(?<!\d)" + re.escape(token) + r"(?!\d)", text):
+            return rank
+    return -1
+
+
+def movie_year(messages) -> str:
+    for msg in messages or []:
+        if is_video_msg(msg):
+            found = re.search(r"\b((?:19|20)\d{2})\b", video_file_name(msg))
+            if found:
+                return found.group(1)
+    return ""
+
+
+def movie_identity(group):
+    """(title, year) identity used to merge same movie at several resolutions."""
+    title = match_key(movie_file_title(group)) or match_key(group_title(group))
+    return (title, movie_year(group))
+
+
+def same_movie(identity, other) -> bool:
+    title, year = identity
+    other_title, other_year = other
+    if not title or title != other_title:
+        return False
+    return not year or not other_year or year == other_year
+
+
+def merge_resolution_groups(groups):
+    """Combine every version of one movie, 1080p first, then 720p."""
+    messages = []
+    seen_ids = set()
+    for group in groups:
+        for msg in group or []:
+            if msg.id in seen_ids:
+                continue
+            seen_ids.add(msg.id)
+            messages.append(msg)
+    messages.sort(
+        key=lambda m: (0 if is_video_msg(m) else 1, -resolution_rank(m), m.id)
+    )
+    merged = []
+    seen_sigs = set()
+    for msg in messages:
+        sig = file_sig(msg) if is_video_msg(msg) else ""
+        if sig and sig in seen_sigs:
+            continue
+        if sig:
+            seen_sigs.add(sig)
+        merged.append(msg)
+    return merged
+
+
 async def find_movie_group_in_channel(client, entity, limit: int = 30, title: str = ""):
     groups = combine_photo_video_groups(
         await collect_groups(client, entity, 0, limit)
@@ -588,7 +658,16 @@ async def find_movie_group_in_channel(client, entity, limit: int = 30, title: st
     if not candidates:
         return None
     candidates.sort(key=lambda pair: pair[0], reverse=True)
-    return candidates[0][1]
+    best = candidates[0][1]
+    best_identity = movie_identity(best)
+    if best_identity[0]:
+        selected = [
+            group for _, group in candidates
+            if same_movie(movie_identity(group), best_identity)
+        ]
+    else:
+        selected = [best]
+    return merge_resolution_groups(selected)
 
 
 async def find_video_near(client, channel_id: int, msg_id: int, title: str):
