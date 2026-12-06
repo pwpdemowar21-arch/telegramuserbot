@@ -10,8 +10,9 @@ Publish flow (copied from movie-reposter, which is proven working):
             -> video file(s) -> a -> wait for bot confirmation
 
 Only forwardable posts are used. A clear photo from the post is the poster,
-except for @mwmainchannel007: its poster and full synopsis come from the
-HomieTV movie catalog while the video still comes from the mwmain post.
+except for @mwmainchannel007 and @bcm12345678: their poster and synopsis come
+from the HomieTV movie catalog, then TMDB, never from the source channel.
+The video still comes from the source post.
 Video thumbnails are never used as posters. Series are skipped. Before
 posting, a movie is checked read-only against the target channel, the bot DM
 and Saved Messages. Posted movies are recorded in Saved Messages.
@@ -868,17 +869,19 @@ async def build_item(client, label: str, source_entity, group):
         key_value = match_key(value)
         if key_value and key_value != title_key and key_value not in alias_keys:
             alias_keys.append(key_value)
-    poster = best_photo(post_messages)
-    if poster is not None:
-        poster_entity = post_entity
-    else:
-        poster = best_photo(group)
-        poster_entity = source_entity
-    if poster is None:
-        if not need_homie:
-            return None, "no clear photo"
+    if need_homie:
+        # mwmain/bcm posts must not supply their own poster. The scan fills
+        # poster_url from HomieTV, then TMDB, and skips when neither has one.
         poster_id = 0
     else:
+        poster = best_photo(post_messages)
+        if poster is not None:
+            poster_entity = post_entity
+        else:
+            poster = best_photo(group)
+            poster_entity = source_entity
+        if poster is None:
+            return None, "no clear photo"
         poster_id = poster.id
 
     return {
@@ -888,6 +891,7 @@ async def build_item(client, label: str, source_entity, group):
         "title_key": title_key,
         "alias_keys": alias_keys,
         "homie_title": file_display or display,
+        "movie_year": movie_year(post_messages) or movie_year(group),
         "watch_link": telegram_link(source_entity, watch_id),
         "post_link": telegram_link(post_entity, post_id),
         "post_entity": post_entity,
@@ -1167,6 +1171,8 @@ async def homietv_movie(title: str):
         lines.append(line)
     synopsis = clean_synopsis("\n".join(lines), title)
     if len(synopsis) < 40:
+        synopsis = ""
+    if not synopsis and not best["image"]:
         return None
     data = {
         "title": best["title"],
@@ -1288,6 +1294,96 @@ async def tmdb_lookup(title: str) -> str:
     except Exception as exc:
         log("TMDB lookup skipped: " + safe_err(exc))
     return ""
+
+
+_TMDB_MOVIE_CACHE = {}
+
+
+def title_and_year(text: str):
+    """Split 'Movie Name (2021)' into ('Movie Name', '2021')."""
+    value = " ".join((text or "").split())
+    found = re.search(r"\(?\b((?:19|20)\d{2})\b\)?", value)
+    year = found.group(1) if found else ""
+    base = re.sub(
+        r"\s*\(\s*(?:19|20)\d{2}\s*\)\s*$|\s+(?:19|20)\d{2}\s*$", "", value
+    ).strip()
+    return (base or value), year
+
+
+async def tmdb_movie(title: str):
+    """Return a TMDB poster/synopsis for a title, or None."""
+    if not TMDB_API_KEY or not title:
+        return None
+    base, year = title_and_year(title)
+    cache_key = (year, match_key(title))
+    cached = _TMDB_MOVIE_CACHE.get(cache_key)
+    if cached is not None and time.time() - cached["at"] < HOMIE_CACHE_SECONDS:
+        return cached["data"]
+    variants = []
+    for value in (base, re.sub(r"[^\x00-\x7F]+", " ", base)):
+        value = " ".join((value or "").split())
+        if value and value not in variants:
+            variants.append(value)
+    bearer = TMDB_API_KEY.startswith("eyJ")
+    headers = {"Accept": "application/json"}
+    if bearer:
+        headers["Authorization"] = "Bearer " + TMDB_API_KEY
+    best = None
+    try:
+        for query in variants:
+            for attempt_year in ((year, "") if year else ("",)):
+                params = {"query": query, "include_adult": "false"}
+                if attempt_year:
+                    params["year"] = attempt_year
+                if not bearer:
+                    params["api_key"] = TMDB_API_KEY
+                res = await asyncio.to_thread(
+                    requests.get,
+                    "https://api.themoviedb.org/3/search/movie",
+                    params=params, timeout=20, headers=headers,
+                )
+                if res.status_code != 200:
+                    continue
+                for row in (res.json() or {}).get("results") or []:
+                    if not row.get("poster_path"):
+                        continue
+                    score = difflib.SequenceMatcher(
+                        None,
+                        match_key(title),
+                        match_key(str(row.get("title") or "")),
+                    ).ratio()
+                    row_year = str(row.get("release_date") or "")[:4]
+                    if year and row_year == year:
+                        score += 0.15
+                    if best is None or score > best[0]:
+                        best = (score, row)
+                if best and best[0] >= 0.62:
+                    break
+            if best and best[0] >= 0.62:
+                break
+        if not best or best[0] < 0.62:
+            return None
+        row = best[1]
+        overview = str(row.get("overview") or "").strip()
+        movie_id = row.get("id")
+        if len(overview) < 40 and movie_id:
+            detail = "https://api.themoviedb.org/3/movie/" + str(movie_id)
+            dparams = {"language": "en-US"} if bearer else {"api_key": TMDB_API_KEY}
+            dres = await asyncio.to_thread(
+                requests.get, detail, params=dparams, timeout=20, headers=headers
+            )
+            if dres.status_code == 200:
+                overview = str((dres.json() or {}).get("overview") or "")
+        data = {
+            "title": str(row.get("title") or base),
+            "image": "https://image.tmdb.org/t/p/w780" + str(row["poster_path"]),
+            "synopsis": clean_synopsis(overview, title),
+        }
+    except Exception as exc:
+        log("TMDB poster lookup skipped: " + safe_err(exc))
+        return None
+    _TMDB_MOVIE_CACHE[cache_key] = {"at": time.time(), "data": data}
+    return data
 
 
 async def resolve_synopsis(client, title: str, source_synopsis: str):
@@ -1543,21 +1639,32 @@ async def scan_once(client, state: State, dry_run: bool) -> None:
                 continue
 
             if item.get("need_homie"):
-                homie = await homietv_movie(item.get("homie_title") or item["title"])
+                lookup_title = item.get("homie_title") or item["title"]
+                homie = await homietv_movie(lookup_title)
                 if homie:
                     item["title"] = homie_display_title(homie["title"])
-                    item["poster_url"] = homie["image"]
-                    item["poster_proxy"] = homie["proxy_image"]
-                    item["synopsis"] = homie["synopsis"]
-                    log("   HomieTV poster + synopsis: " + homie["title"][:60])
-                else:
-                    item["need_homie"] = False
-                    if not item.get("poster_id") and not item.get("poster_url"):
-                        log(f"   SKIP {gid}: ပိုစတာမရှိ — Bot ဆီ မပို့ဘူး")
-                        if not dry_run:
-                            state.set_last_id(key, gid)
-                        continue
-                    log("   HomieTV match မရ — source ပုံ/ဇာတ်ညွှန်း သုံးမယ်")
+                    if homie.get("image"):
+                        item["poster_url"] = homie["image"]
+                        item["poster_proxy"] = homie.get("proxy_image", "")
+                        log("   HomieTV poster: " + homie["title"][:60])
+                    if homie.get("synopsis"):
+                        item["synopsis"] = homie["synopsis"]
+                if not item.get("poster_url"):
+                    tmdb_title = lookup_title
+                    if item.get("movie_year"):
+                        tmdb_title = lookup_title + " (" + str(item["movie_year"]) + ")"
+                    tmdb = await tmdb_movie(tmdb_title)
+                    if tmdb:
+                        item["poster_url"] = tmdb["image"]
+                        item["poster_proxy"] = ""
+                        if not item.get("synopsis"):
+                            item["synopsis"] = tmdb["synopsis"]
+                        log("   HomieTV မရ — TMDB poster: " + tmdb["title"][:60])
+                if not item.get("poster_url"):
+                    log(f"   SKIP {gid}: ပိုစတာမရှိ — Bot ဆီ မပို့ဘူး")
+                    if not dry_run:
+                        state.set_last_id(key, gid)
+                    continue
 
             final_key = match_key(item["title"])
             if final_key:
