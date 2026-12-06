@@ -72,7 +72,7 @@ except Exception:
 TARGET_SCAN_LIMIT = int(os.environ.get("TARGET_SCAN_LIMIT", "1200"))
 DM_SCAN_LIMIT = int(os.environ.get("DM_SCAN_LIMIT", "400"))
 SAVED_SCAN_LIMIT = int(os.environ.get("SAVED_SCAN_LIMIT", "200"))
-INVITE_SCAN_LIMIT = int(os.environ.get("INVITE_SCAN_LIMIT", "80"))
+INVITE_SCAN_LIMIT = int(os.environ.get("INVITE_SCAN_LIMIT", "200"))
 DELAY = float(os.environ.get("DELAY", "2.0"))
 CONFIRM_TIMEOUT = float(os.environ.get("CONFIRM_TIMEOUT", "420"))
 MAX_SEEN_KEYS = int(os.environ.get("MAX_SEEN_KEYS", "3000"))
@@ -568,7 +568,9 @@ async def find_movie_group_in_channel(client, entity, limit: int = 30, title: st
     )
     candidates = []
     for group in groups:
-        if not movie_messages(group) or best_photo(group) is None:
+        # Invite-linked movie channels often post video-only messages, so a
+        # photo must not be required here: the source post provides the poster.
+        if not movie_messages(group):
             continue
         if not all(is_forwardable(m) for m in group):
             continue
@@ -576,7 +578,9 @@ async def find_movie_group_in_channel(client, entity, limit: int = 30, title: st
         if title:
             want = compact_key(title)
             got = compact_key(group_title(group))
-            if want and got:
+            if want:
+                if not got:
+                    continue
                 score = difflib.SequenceMatcher(None, want, got).ratio()
                 if score < 0.62:
                     continue
