@@ -135,7 +135,9 @@ async def retry(coro_factory, times: int = 5):
 
 LINK_RE = re.compile(r"t\.me/c/(\d+)/(\d+)")
 USER_LINK_RE = re.compile(r"t\.me/([A-Za-z0-9_]+)/(\d+)")
-INVITE_RE = re.compile(r"https?://t\.me/\+([A-Za-z0-9_-]+)")
+INVITE_RE = re.compile(
+    r"(?:https?://)?t\.me/(?:\+|joinchat/)([A-Za-z0-9_-]+)"
+)
 DEEP_LINK_RE = re.compile(r"https?://t\.me/UwinzawnyuntBot\?start=[A-Za-z0-9_-]+", re.I)
 WEB_MOVIE_RE = re.compile(r"homietv\.com/movie/([A-Za-z0-9-]+)", re.I)
 
@@ -766,32 +768,37 @@ async def build_item(client, label: str, source_entity, group):
     )
     source_caption = caption
     source_display = caption_title(caption).strip()
-    display = source_display
-    file_display = movie_file_title(group)
-    if needs_homie(label) and file_display:
-        # Video-only channels (e.g. @bcm12345678) caption the post with a
-        # number only; the movie name lives in the document filename.
-        display = file_display
-    title_key = match_key(display) or match_key(caption)
-    if not title_key:
-        return None, "no title"
-    if is_series(display) or is_series(caption):
-        return None, "series — @UwinzawnyuntBot ဆီ မပို့ဘူး"
-    if is_ad_text(caption):
-        return None, "ကြော်ငြာ/ဂိမ်း post — မပို့ဘူး"
-
-    post_entity = source_entity
-    post_messages = group
-    poster_entity = source_entity
+    source_is_homie = needs_homie(label)
 
     direct_videos = movie_messages(group)
     tme_link = find_movie_link(caption)
     invite = find_invite_link(caption)
     marker = has_movie_marker(caption)
 
+    file_display = movie_file_title(group)
+    display = source_display
+    if source_is_homie and file_display:
+        # Video-only channels (e.g. @bcm12345678) caption the post with a
+        # number only; the movie name lives in the document filename.
+        display = file_display
+    title_key = match_key(display) or match_key(caption)
+
+    if is_series(display) or is_series(caption):
+        return None, "series — @UwinzawnyuntBot ဆီ မပို့ဘူး"
+    if is_ad_text(caption):
+        return None, "ကြော်ငြာ/ဂိမ်း post — မပို့ဘူး"
+
+    has_link = bool(tme_link or invite)
+    if not title_key and not has_link:
+        return None, "no title"
+
+    post_entity = source_entity
+    post_messages = group
+    poster_entity = source_entity
+
     resolved = False
     tme_error = ""
-    if tme_link and (needs_homie(label) or marker or not direct_videos):
+    if tme_link and (source_is_homie or marker or not direct_videos):
         channel_id, msg_id = tme_link
         try:
             fetched = await client.get_messages(channel_id, ids=[msg_id])
@@ -826,7 +833,9 @@ async def build_item(client, label: str, source_entity, group):
         try:
             post_entity = await asyncio.wait_for(client.get_entity(invite), 8)
             found = await asyncio.wait_for(
-                find_movie_group_in_channel(client, post_entity, INVITE_SCAN_LIMIT, display),
+                find_movie_group_in_channel(
+                    client, post_entity, INVITE_SCAN_LIMIT, display
+                ),
                 20,
             )
         except Exception as exc:
@@ -839,9 +848,11 @@ async def build_item(client, label: str, source_entity, group):
         poster_entity = post_entity
         resolved = True
 
-    if not resolved and needs_homie(label) and not direct_videos:
+    if not resolved and source_is_homie and not direct_videos:
         return None, tme_error or "no movie link"
 
+    # A resolved link/invite is authoritative: its caption or file name gives
+    # the movie title. This lets invite posts work for every source channel.
     linked_caption = next(
         (m.message for m in post_messages
          if is_video_msg(m) and getattr(m, "message", "") and m.message.strip()),
@@ -850,29 +861,37 @@ async def build_item(client, label: str, source_entity, group):
         (m.message for m in post_messages if getattr(m, "message", "") and m.message.strip()),
         "",
     )
-    if linked_caption and linked_caption != caption and (needs_homie(label) or marker):
-        caption = linked_caption
-        display = caption_title(caption).strip()
-        title_key = match_key(display) or match_key(caption)
-        if not title_key:
-            return None, "no title"
-        if is_series(display) or is_series(caption):
-            return None, "series — @UwinzawnyuntBot ဆီ မပို့ဘူး"
+    if linked_caption and linked_caption != caption:
+        candidate_display = caption_title(linked_caption).strip()
+        candidate_key = match_key(candidate_display) or match_key(linked_caption)
+        if candidate_key and (
+            not title_key or source_is_homie or marker or not direct_videos
+        ):
+            caption = linked_caption
+            display = candidate_display
+            title_key = candidate_key
 
     file_display = movie_file_title(post_messages) or movie_file_title(group)
-    if needs_homie(label) and file_display:
-        # Deep caption (the movie file name) is the reliable English title:
-        # mwmain posts use localized captions, which do not match HomieTV.
+    numeric_title = bool(display) and bool(re.fullmatch(r"[\d\s]+", display))
+    if file_display and (
+        source_is_homie
+        or not direct_videos
+        or not display
+        or numeric_title
+    ):
+        # File names are the most reliable title for linked/invite movies and
+        # for posts whose caption is only a number.
         display = file_display
         title_key = match_key(display) or match_key(caption)
-        if not title_key:
-            return None, "no title"
-        if is_series(display) or is_series(caption):
-            return None, "series — @UwinzawnyuntBot ဆီ မပို့ဘူး"
+
+    if not title_key:
+        return None, "no title"
+    if is_series(display) or is_series(caption):
+        return None, "series — @UwinzawnyuntBot ဆီ မပို့ဘူး"
 
     videos = movie_messages(post_messages)
     if not videos:
-        return None, "no movie file"
+        return None, tme_error or "no movie file"
     if not all(is_forwardable(m) for m in post_messages):
         return None, "forwarding disabled"
 
@@ -886,13 +905,13 @@ async def build_item(client, label: str, source_entity, group):
         # The linked video caption is often only the localized title; keep
         # the original source synopsis as a fallback when HomieTV has no match.
         synopsis = clean_synopsis(source_caption, source_display)
-    need_homie = needs_homie(label)
+    need_homie = source_is_homie
     alias_keys = []
     for value in (display, file_display, source_display, source_caption, caption):
         key_value = match_key(value)
         if key_value and key_value != title_key and key_value not in alias_keys:
             alias_keys.append(key_value)
-    if need_homie:
+    if source_is_homie:
         # mwmain/bcm posts must not supply their own poster. The scan fills
         # poster_url from HomieTV, then TMDB, and skips when neither has one.
         poster_id = 0
@@ -904,8 +923,12 @@ async def build_item(client, label: str, source_entity, group):
             poster = best_photo(group)
             poster_entity = source_entity
         if poster is None:
-            return None, "no clear photo"
-        poster_id = poster.id
+            # No usable source photo (common for invite-only posts): allow the
+            # same HomieTV -> TMDB poster fallback used by mwmain/bcm.
+            need_homie = True
+            poster_id = 0
+        else:
+            poster_id = poster.id
 
     return {
         "label": label,
