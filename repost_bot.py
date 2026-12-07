@@ -441,7 +441,10 @@ def process_messages(messages, preview_only=False):
     first = messages[0]
     chat_id = first["chat"]["id"]
     source = source_caption(first, messages)
-    log("PROCESS", "msgs=" + str(len(messages)), "src_chars=" + str(len(source)))
+    log("PROCESS", "msgs=" + str(len(messages)), "src_chars=" + str(len(source)),
+        "user=" + str((first.get("from") or {}).get("id")))
+    if not preview_only:
+        send(chat_id, "⏳ လက်ခံရပြီ — မြန်မာလို ပြန်ရေးနေတယ်...")
     caption = build_caption(source)
     if not caption:
         send(chat_id, "❌ ဘာသာပြန် မရပါ။ ခဏနေရင် ထပ်စမ်းပါ။")
@@ -491,7 +494,7 @@ def run():
                 msg = upd.get("message")
                 if not msg:
                     continue
-                if msg.get("from", {}).get("is_bot"):
+                if (msg.get("from") or {}).get("is_bot"):
                     continue
                 if not is_allowed(msg):
                     send(msg["chat"]["id"], "ဒီ bot ကို သုံးခွင့် မရှိပါ။")
