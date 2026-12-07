@@ -1877,6 +1877,24 @@ async def bootstrap():
     await idle()
 
 
+def start_repost_bot():
+    """Start the optional repost bot thread (forwarded movie posts -> new channel)."""
+    if not os.environ.get("REPOST_BOT_TOKEN", "").strip():
+        logger.info("repost bot: REPOST_BOT_TOKEN not set — disabled")
+        return
+    try:
+        import repost_bot
+        threading.Thread(
+            target=repost_bot.run, name="repost-bot", daemon=True
+        ).start()
+        logger.info(
+            "repost bot: thread started (target=%s)",
+            os.environ.get("REPOST_TARGET_CHANNEL", "?"),
+        )
+    except Exception as e:
+        logger.error(f"repost bot: failed to start: {type(e).__name__}: {e}")
+
+
 if __name__ == "__main__":
     if sys.platform == "win32":
         asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
@@ -1885,6 +1903,7 @@ if __name__ == "__main__":
     if not FILTER_CHANNEL:
         raise SystemExit("FILTER_CHANNEL env var required (target DB channel for saving)")
     threading.Thread(target=run_web, daemon=True).start()
+    start_repost_bot()
     logger.info("Starting Movie Vault Bot...")
     loop = asyncio.get_event_loop()
     loop.run_until_complete(bootstrap())
