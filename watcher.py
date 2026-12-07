@@ -638,31 +638,47 @@ async def find_movie_group_in_channel(client, entity, limit: int = 30, title: st
         await collect_groups(client, entity, 0, limit)
     )
     candidates = []
+    want = compact_key(title) if title else ""
+    stats = {"groups": len(groups), "video": 0, "blocked": 0}
+    rejects = []
     for group in groups:
         # Invite-linked movie channels often post video-only messages, so a
         # photo must not be required here: the source post provides the poster.
         if not movie_messages(group):
             continue
+        stats["video"] += 1
         if not all(is_forwardable(m) for m in group):
+            stats["blocked"] += 1
             continue
         score = 0.0
-        if title:
-            want = compact_key(title)
+        if want:
+            cap_title = group_title(group)
+            file_title = movie_file_title(group)
             # Invite-linked channels often have no caption at all; fall back
             # to the document file name so the movie can still be matched.
-            got = compact_key(group_title(group)) or compact_key(
-                movie_file_title(group)
-            )
-            if want:
-                if got:
-                    score = difflib.SequenceMatcher(None, want, got).ratio()
-                    if score < 0.62:
-                        continue
-                else:
-                    # No caption and no usable file name: keep it as a weak
-                    # candidate instead of dropping the post outright.
-                    score = 0.0
+            got = compact_key(cap_title) or compact_key(file_title)
+            if got:
+                score = difflib.SequenceMatcher(None, want, got).ratio()
+                if score < 0.62:
+                    if len(rejects) < 6:
+                        rejects.append((score, cap_title, file_title))
+                    continue
+            else:
+                # No caption and no usable file name: keep it as a weak
+                # candidate instead of dropping the post outright.
+                score = 0.0
         candidates.append((score, group))
+    if want and not candidates:
+        label = (getattr(entity, "title", "") or getattr(entity, "username", "") or "")[:50]
+        log(
+            "   invite match မရ: channel=%r groups=%d video=%d blocked=%d want=%r"
+            % (label, stats["groups"], stats["video"], stats["blocked"], title[:70])
+        )
+        for score, cap_title, file_title in rejects:
+            log(
+                "      score=%.2f cap=%r file=%r"
+                % (score, cap_title[:60], file_title[:60])
+            )
     if not candidates:
         return None
     candidates.sort(key=lambda pair: pair[0], reverse=True)

@@ -1833,6 +1833,18 @@ async def watch_worker():
             await asyncio.sleep(60)
 
 
+async def watch_startup_scan():
+    """Optional one-off scan after boot, enabled with WATCH_SCAN_ON_START=1."""
+    await asyncio.sleep(20)
+    if _watch_lock.locked():
+        return
+    ok, msg = await run_watch_scan(dry_run=False)
+    if ok:
+        logger.info("startup watcher: " + msg)
+    else:
+        logger.warning("startup watcher: " + msg)
+
+
 async def bootstrap():
     logger.info(
         "bootstrap v%s: FILTER_CHANNEL=%r DB_PEER_HASH=%s",
@@ -1857,6 +1869,11 @@ async def bootstrap():
     except Exception as e:
         logger.error(f"peer setup: {e}")
     asyncio.create_task(watch_worker())
+    if os.environ.get("WATCH_SCAN_ON_START", "").strip().lower() in (
+        "1", "true", "yes", "on"
+    ):
+        logger.info("watcher: startup scan armed (WATCH_SCAN_ON_START)")
+        asyncio.create_task(watch_startup_scan())
     await idle()
 
 
