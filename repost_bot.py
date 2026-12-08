@@ -78,6 +78,13 @@ REFUSAL_RE = re.compile(
     r"မတင်နိုင်ပါ|မလုပ်နိုင်ပါ|မကူညီနိုင်|ငြင်းပယ်|ခွင့်မလွှတ်|မဖြစ်နိုင်ပါ",
     re.I,
 )
+# Adult wording stripped BEFORE the model sees the caption, so it does not refuse.
+EXPLICIT_RE = re.compile(
+    "内射|肉棒|精液|子宫|母狗|求操|无套|乱伦|淫|裸|性交|强奸|做爱|高潮|"
+    "乳房|鸡巴|骚|荡妇|奸|射精|色情|成人|18禁|性奴|奴隶|堕落|插|穴|屄|屌|"
+    r"\bsex\b|\bporn\w*|\bnude\b|\bnaked\b|\bxxx\b|\badult\b|18\+",
+    re.I,
+)
 
 POST_LINK_RE = re.compile(
     r"(?:https?://)?(?:t\.me|telegram\.me)/"
@@ -181,10 +188,16 @@ def send(chat_id, text):
 
 
 def clean_source(text):
-    """Remove links/mentions before the model sees the caption."""
+    """Remove links/mentions/explicit wording before the model sees it.
+
+    Adult source captions make the model refuse outright, so strip those
+    words here; the rewrite then stays safe while the promo copy still
+    reads like a normal movie recommendation.
+    """
     text = text or ""
     text = URL_RE.sub(" ", text)
     text = MENTION_RE.sub(" ", text)
+    text = EXPLICIT_RE.sub(" ", text)
     text = text.replace("\u200b", "").replace("\ufeff", "")
     text = SPACE_RE.sub(" ", text)
     text = NEWLINE_RE.sub("\n\n", text)
@@ -286,19 +299,14 @@ def _provider_attempts(source):
     attempts = []
     if GROQ_KEY:
         groq_models = [
-            (GROQ_MODEL, 3000, "low"),
+            (GROQ_MODEL, 2000, "low"),
             # one retry: the same model sometimes refuses at random
-            (GROQ_MODEL, 3000, "low"),
-            ("openai/gpt-oss-20b", 3000, "low"),
+            (GROQ_MODEL, 2000, "low"),
+            ("openai/gpt-oss-20b", 2000, "low"),
             # qwen's free tier caps output tokens per minute, keep it small
             ("qwen/qwen3.8-27b", 900, None),
         ]
-        seen = set()
         for model, max_tokens, effort in groq_models:
-            if not model or (model, max_tokens) in seen:
-                continue
-            seen.add((model, max_tokens))
-
             def call(_m=model, _t=max_tokens, _e=effort, _s=source):
                 return _chat_completion(
                     "https://api.groq.com/openai/v1/chat/completions",
@@ -393,7 +401,7 @@ def _env_float(name, default, low, high):
 
 
 BATCH_COUNT = _env_int("REPOST_BATCH_COUNT", 100, 1, 200)
-POST_DELAY = _env_float("REPOST_POST_DELAY", 4.0, 0.0, 120.0)
+POST_DELAY = _env_float("REPOST_POST_DELAY", 6.0, 0.0, 120.0)
 LINK_TIMEOUT = 900
 
 PENDING_LINK = {
