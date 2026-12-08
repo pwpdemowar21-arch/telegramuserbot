@@ -11,9 +11,11 @@ Only standard library is used (urllib / json / sqlite-free).
 
 import json
 import os
+import queue
 import random
 import re
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -399,6 +401,45 @@ PENDING_LINK = {
     "expected": 0, "seen": 0, "started": 0.0, "abort": False,
 }
 _last_post = [0.0]
+
+# Batch posts are queued so the polling loop stays free to see /stop.
+BATCH_QUEUE = queue.Queue()
+_batch_worker_lock = threading.Lock()
+_batch_worker_ref = [None]
+
+
+def _batch_worker():
+    while True:
+        messages = BATCH_QUEUE.get()
+        try:
+            if messages is None:
+                return
+            process_messages(messages)
+        except Exception as exc:
+            log("BATCH_WORKER_ERR", type(exc).__name__, str(exc)[:160])
+        finally:
+            BATCH_QUEUE.task_done()
+
+
+def _ensure_batch_worker():
+    with _batch_worker_lock:
+        worker = _batch_worker_ref[0]
+        if worker is not None and worker.is_alive():
+            return
+        worker = threading.Thread(target=_batch_worker,
+                                  name="repost-batch", daemon=True)
+        worker.start()
+        _batch_worker_ref[0] = worker
+
+
+def dispatch(messages):
+    """Queue posts while a link batch runs; post inline otherwise."""
+    if PENDING_LINK.get("chat") and not PENDING_LINK.get("abort"):
+        _ensure_batch_worker()
+        BATCH_QUEUE.put(
+            sorted(messages, key=lambda m: m.get("message_id", 0)))
+    else:
+        process_messages(messages)
 
 
 def configure_link_fetcher(fetcher):
@@ -832,7 +873,7 @@ def run():
                     entry["ts"] = time.time()
                     continue
 
-                process_messages([msg])
+                dispatch([msg])
 
             # Flush album buffers after a short quiet period.
             wait = 3.0 if PENDING_LINK.get("chat") else 1.5
@@ -840,7 +881,7 @@ def run():
                      if time.time() - e["ts"] >= wait]
             for gid in ready:
                 entry = pending.pop(gid)
-                process_messages(entry["items"])
+                dispatch(entry["items"])
 
             # Expire a link request that never finished forwarding.
             if PENDING_LINK.get("chat") and (
