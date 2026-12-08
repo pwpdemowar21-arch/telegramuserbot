@@ -401,6 +401,7 @@ PENDING_LINK = {
     "expected": 0, "seen": 0, "started": 0.0, "abort": False,
 }
 _last_post = [0.0]
+_batch_lock = threading.Lock()
 
 # Batch posts are queued so the polling loop stays free to see /stop.
 BATCH_QUEUE = queue.Queue()
@@ -434,7 +435,7 @@ def _ensure_batch_worker():
 
 def dispatch(messages):
     """Queue posts while a link batch runs; post inline otherwise."""
-    if PENDING_LINK.get("chat") and not PENDING_LINK.get("abort"):
+    if PENDING_LINK.get("chat"):
         _ensure_batch_worker()
         BATCH_QUEUE.put(
             sorted(messages, key=lambda m: m.get("message_id", 0)))
@@ -456,13 +457,15 @@ def clear_pending_link():
 def _batch_seen(count):
     if not PENDING_LINK.get("chat"):
         return
-    PENDING_LINK["seen"] = int(PENDING_LINK.get("seen") or 0) + max(0, count)
-    PENDING_LINK["ts"] = time.time()
+    with _batch_lock:
+        PENDING_LINK["seen"] = int(PENDING_LINK.get("seen") or 0) + max(0, count)
+        PENDING_LINK["ts"] = time.time()
 
 
 def _batch_finished():
-    expected = int(PENDING_LINK.get("expected") or 0)
-    seen = int(PENDING_LINK.get("seen") or 0)
+    with _batch_lock:
+        expected = int(PENDING_LINK.get("expected") or 0)
+        seen = int(PENDING_LINK.get("seen") or 0)
     return bool(expected) and seen >= expected
 
 
@@ -848,10 +851,6 @@ def run():
                 text = (msg.get("text") or "").strip()
                 if text.startswith("/"):
                     handle_command(msg, text)
-                    continue
-
-                if PENDING_LINK.get("abort") and is_movie_post(msg):
-                    process_messages([msg])
                     continue
 
                 link = extract_post_link(text)
