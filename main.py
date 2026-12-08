@@ -7,6 +7,7 @@ import sys
 import threading
 import tempfile
 import time
+import urllib.request
 
 # Fix for Python 3.14: Pyrogram needs an event loop before import
 try:
@@ -1738,6 +1739,33 @@ def run_web():
         logger.error(f"web server: {e}")
 
 
+def run_keepalive():
+    """Keep the free Render web service awake by pinging its public URL."""
+    url = os.environ.get("KEEPALIVE_URL", "").strip()
+    if not url:
+        host = os.environ.get("RENDER_EXTERNAL_HOSTNAME", "").strip()
+        if host:
+            url = "https://" + host + "/"
+    if not url:
+        return
+    logger.info("keepalive: self-ping %s every 5 min", url)
+    time.sleep(20)
+    first_ok = False
+    while True:
+        try:
+            req = urllib.request.Request(
+                url, headers={"User-Agent": "keepalive/1.0"})
+            with urllib.request.urlopen(req, timeout=90) as res:
+                res.read(1)
+            if not first_ok:
+                first_ok = True
+                logger.info("keepalive: first ping OK")
+        except Exception as exc:
+            logger.warning("keepalive ping failed: %s: %s",
+                           type(exc).__name__, str(exc)[:100])
+        time.sleep(300)
+
+
 def read_persisted_db_peer_hash():
     try:
         with open(DB_PEER_HASH_FILE, "r", encoding="utf-8") as fh:
@@ -2001,6 +2029,7 @@ if __name__ == "__main__":
     if not FILTER_CHANNEL:
         raise SystemExit("FILTER_CHANNEL env var required (target DB channel for saving)")
     threading.Thread(target=run_web, daemon=True).start()
+    threading.Thread(target=run_keepalive, daemon=True).start()
     loop = asyncio.get_event_loop()
     start_repost_bot(loop)
     logger.info("Starting Movie Vault Bot...")
