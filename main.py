@@ -1918,8 +1918,8 @@ def _parse_tme_post(url):
     return m.group("user"), int(m.group("msg"))
 
 
-async def _forward_link_to_repost_bot(url):
-    """Use the watcher user session to forward a t.me post into the repost bot DM."""
+async def _forward_link_to_repost_bot(url, limit=100):
+    """Forward the linked post + the next N posts into the repost bot DM."""
     api_id, api_hash, session = _watch_credentials()
     if not (api_id and api_hash and session):
         return False, "watch session မရှိပါ"
@@ -1927,8 +1927,14 @@ async def _forward_link_to_repost_bot(url):
     if not parsed:
         return False, "လင့်ပုံစံ မမှန်ပါ"
     chat_ref, msg_id = parsed
+    try:
+        limit = int(limit)
+    except (TypeError, ValueError):
+        limit = 100
+    limit = max(1, min(200, limit))
 
     from telethon import TelegramClient
+    from telethon.errors import FloodWaitError
     from telethon.sessions import StringSession
 
     acquired = False
@@ -1949,33 +1955,76 @@ async def _forward_link_to_repost_bot(url):
             entity = await client.get_entity(chat_ref)
         except Exception:
             entity = chat_ref
-        msg = await client.get_messages(entity, ids=msg_id)
-        if not msg or getattr(msg, "empty", False):
+
+        # Collect the linked post and the posts that follow it, keeping
+        # albums grouped so they arrive as one album in the bot DM.
+        groups = []
+        async for m in client.iter_messages(
+                entity, min_id=max(0, msg_id - 1), reverse=True, limit=limit):
+            if not m or getattr(m, "empty", False):
+                continue
+            gid = getattr(m, "grouped_id", None)
+            if gid and groups and groups[-1]["gid"] == gid:
+                groups[-1]["ids"].append(m.id)
+            else:
+                groups.append({"gid": gid, "ids": [m.id]})
+        if not groups:
             return False, "post မတွေ့ပါ"
-        msgs = [msg]
-        grouped = getattr(msg, "grouped_id", None)
-        if grouped:
-            around = await client.get_messages(
-                entity, min_id=max(1, msg.id - 12), max_id=msg.id + 12)
-            same = [m for m in around
-                    if getattr(m, "grouped_id", None) == grouped]
-            if same:
-                msgs = sorted(same, key=lambda m: m.id)
+
         bot_entity = await client.get_entity(
             os.environ.get("REPOST_BOT_USERNAME", "@movierecapbot_bot").strip())
-        try:
-            await client.forward_messages(
-                bot_entity, [m.id for m in msgs], from_peer=entity)
-        except Exception:
-            media = [m.media for m in msgs if getattr(m, "media", None)]
-            if not media:
-                raise
-            caption = next((m.message for m in msgs
-                            if getattr(m, "message", "")), "")
-            await client.send_file(
-                bot_entity, media if len(media) > 1 else media[0],
-                caption=caption)
-        return True, bridge
+
+        forwarded = 0
+        burst = 0
+        for group in groups:
+            ok_group = False
+            try:
+                await client.forward_messages(
+                    bot_entity, group["ids"], from_peer=entity)
+                ok_group = True
+            except FloodWaitError as exc:
+                await asyncio.sleep(int(getattr(exc, "seconds", 5)) + 2)
+                try:
+                    await client.forward_messages(
+                        bot_entity, group["ids"], from_peer=entity)
+                    ok_group = True
+                except Exception:
+                    ok_group = False
+            except Exception:
+                ok_group = False
+            if ok_group:
+                forwarded += len(group["ids"])
+            else:
+                # Restricted/unsupported forward: re-upload each item.
+                for mid in group["ids"]:
+                    try:
+                        m = await client.get_messages(entity, ids=mid)
+                    except Exception:
+                        m = None
+                    if not m or getattr(m, "empty", False):
+                        continue
+                    try:
+                        if getattr(m, "media", None):
+                            await client.send_file(
+                                bot_entity, m.media,
+                                caption=getattr(m, "message", "") or "")
+                        elif getattr(m, "message", ""):
+                            await client.send_message(bot_entity, m.message)
+                        else:
+                            continue
+                        forwarded += 1
+                    except FloodWaitError as exc:
+                        await asyncio.sleep(
+                            int(getattr(exc, "seconds", 5)) + 2)
+                    except Exception:
+                        continue
+            burst += len(group["ids"])
+            if burst >= 10:
+                await asyncio.sleep(1.2)
+                burst = 0
+        if not forwarded:
+            return False, "post တင်ပို့မရပါ"
+        return True, "%s|%d" % (bridge, forwarded)
     except Exception as exc:
         logger.warning("repost link forward: %s: %s",
                        type(exc).__name__, str(exc)[:120])
@@ -1989,11 +2038,11 @@ async def _forward_link_to_repost_bot(url):
             _watch_lock.release()
 
 
-def _repost_link_fetcher(loop, url):
+def _repost_link_fetcher(loop, url, count=100):
     try:
         fut = asyncio.run_coroutine_threadsafe(
-            _forward_link_to_repost_bot(url), loop)
-        return fut.result(timeout=180)
+            _forward_link_to_repost_bot(url, count), loop)
+        return fut.result(timeout=900)
     except Exception as exc:
         logger.warning("repost link fetcher: %s", type(exc).__name__)
         return False, type(exc).__name__
@@ -2008,7 +2057,7 @@ def start_repost_bot(loop=None):
         import repost_bot
         if loop is not None:
             repost_bot.configure_link_fetcher(
-                lambda url: _repost_link_fetcher(loop, url))
+                lambda url, count=100: _repost_link_fetcher(loop, url, count))
         threading.Thread(
             target=repost_bot.run, name="repost-bot", daemon=True
         ).start()

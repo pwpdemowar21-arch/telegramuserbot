@@ -137,18 +137,37 @@ def api(method, payload=None, timeout=45):
     if payload is not None:
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         headers["Content-Type"] = "application/json"
-    req = urllib.request.Request(API + method, data=data, headers=headers)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as res:
-            return json.loads(res.read().decode("utf-8") or "{}")
-    except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", "replace")
-        # Never echo anything that could contain the token.
-        log("TG_HTTP_ERR", exc.code, method, body[:160].replace("\n", " "))
-        return {}
-    except Exception as exc:
-        log("TG_ERR", type(exc).__name__, method)
-        return {}
+    for attempt in range(3):
+        req = urllib.request.Request(API + method, data=data, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as res:
+                return json.loads(res.read().decode("utf-8") or "{}")
+        except urllib.error.HTTPError as exc:
+            body = exc.read().decode("utf-8", "replace")
+            wait = 0
+            try:
+                wait = int((json.loads(body).get("parameters") or {})
+                           .get("retry_after") or 0)
+            except Exception:
+                wait = 0
+            if not wait:
+                try:
+                    wait = int(exc.headers.get("Retry-After") or 0)
+                except Exception:
+                    wait = 0
+            if exc.code == 429 and attempt < 2:
+                wait = min(wait or 8, 65)
+                log("TG_RATE_LIMIT", method, "sleep=" + str(wait))
+                time.sleep(wait)
+                continue
+            # Never echo anything that could contain the token.
+            log("TG_HTTP_ERR", exc.code, method,
+                body[:160].replace("\n", " "))
+            return {}
+        except Exception as exc:
+            log("TG_ERR", type(exc).__name__, method)
+            return {}
+    return {}
 
 
 def send(chat_id, text):
@@ -229,8 +248,25 @@ def _chat_completion(url, key, model, source, max_tokens=3000,
         },
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=120) as res:
-        data = json.loads(res.read().decode("utf-8") or "{}")
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(req, timeout=120) as res:
+                data = json.loads(res.read().decode("utf-8") or "{}")
+            break
+        except urllib.error.HTTPError as exc:
+            if exc.code == 429 and attempt < 2:
+                wait = 0
+                try:
+                    wait = int(exc.headers.get("Retry-After") or 0)
+                except Exception:
+                    wait = 0
+                wait = min(wait or 15, 65)
+                log("LLM_RATE_LIMIT", model, "sleep=" + str(wait))
+                time.sleep(wait)
+                continue
+            raise
+    else:
+        return "", {"finish": "rate_limited", "len": 0}
     choices = data.get("choices") or []
     if not choices:
         return "", {"finish": "no_choice", "len": 0}
@@ -334,20 +370,59 @@ def is_movie_post(msg):
     return False
 
 
-# --- link bridge (userbot fetches a t.me post and forwards it to this bot) ---
+# --- link bridge (userbot fetches t.me posts and forwards them to this bot) ---
 LINK_FETCHER = None
-PENDING_LINK = {"chat": None, "ts": 0.0, "url": "", "bridge": None}
-LINK_TIMEOUT = 180
+
+
+def _env_int(name, default, low, high):
+    try:
+        value = int(os.getenv(name, str(default)) or default)
+    except (TypeError, ValueError):
+        value = default
+    return max(low, min(high, value))
+
+
+def _env_float(name, default, low, high):
+    try:
+        value = float(os.getenv(name, str(default)) or default)
+    except (TypeError, ValueError):
+        value = default
+    return max(low, min(high, value))
+
+
+BATCH_COUNT = _env_int("REPOST_BATCH_COUNT", 100, 1, 200)
+POST_DELAY = _env_float("REPOST_POST_DELAY", 4.0, 0.0, 120.0)
+LINK_TIMEOUT = 900
+
+PENDING_LINK = {
+    "chat": None, "ts": 0.0, "url": "", "bridge": None,
+    "expected": 0, "seen": 0, "started": 0.0, "abort": False,
+}
+_last_post = [0.0]
 
 
 def configure_link_fetcher(fetcher):
-    """main.py passes a sync callable(url) -> (ok, info)."""
+    """main.py passes a sync callable(url, count) -> (ok, "bridge|username|count")."""
     global LINK_FETCHER
     LINK_FETCHER = fetcher
 
 
 def clear_pending_link():
-    PENDING_LINK.update(chat=None, ts=0.0, url="", bridge=None)
+    PENDING_LINK.update(chat=None, ts=0.0, url="", bridge=None,
+                        expected=0, seen=0, started=0.0, abort=False)
+
+
+def _batch_seen(count):
+    if not PENDING_LINK.get("chat"):
+        return
+    PENDING_LINK["seen"] = int(PENDING_LINK.get("seen") or 0) + max(0, count)
+    PENDING_LINK["ts"] = time.time()
+
+
+def _batch_finished():
+    expected = int(PENDING_LINK.get("expected") or 0)
+    seen = int(PENDING_LINK.get("seen") or 0)
+    return bool(expected) and seen >= expected
 
 
 def handle_link(msg, url):
@@ -361,23 +436,43 @@ def handle_link(msg, url):
         send(chat_id, "⏳ အရင်ပို့တဲ့ လင့် မပြီးသေးပါ။ ခဏစောင့်ပြီး ထပ်ပို့ပါ။")
         return
     clear_pending_link()
-    PENDING_LINK.update(chat=chat_id, ts=time.time(), url=url)
-    send(chat_id, "🔎 လင့်ကနေ ဇာတ်ကားကို ရှာနေတယ်...")
+    count = BATCH_COUNT
+    PENDING_LINK.update(chat=chat_id, ts=time.time(), url=url,
+                        started=time.time())
+    send(chat_id, "🔎 လင့်ကနေ post %d ခုအထိ ရှာနေတယ်..." % count)
     try:
-        ok, info = LINK_FETCHER(url)
+        try:
+            ok, info = LINK_FETCHER(url, count)
+        except TypeError:
+            ok, info = LINK_FETCHER(url)
     except Exception as exc:
         ok, info = False, type(exc).__name__
     if not ok:
         clear_pending_link()
         send(chat_id, "❌ လင့်ကနေ မရနိုင်ပါ — " + str(info)[:120])
         return
-    # info is "id|username" of the userbot that forwarded the post
+    # info is "id|username|count" of the userbot that forwarded the posts
+    parts = str(info).split("|")
     try:
-        bridge_id = int(str(info).split("|")[0])
+        bridge_id = int(parts[0])
     except (TypeError, ValueError):
         bridge_id = None
-    PENDING_LINK["bridge"] = bridge_id
-    log("LINK_FORWARDED", "url=" + url, "bridge=" + str(bridge_id))
+    fetched = count
+    if len(parts) >= 3:
+        try:
+            fetched = int(parts[2])
+        except (TypeError, ValueError):
+            fetched = count
+    if fetched <= 0:
+        clear_pending_link()
+        send(chat_id, "❌ ဒီလင့်မှာ တင်ထားတဲ့ post မတွေ့ပါ။")
+        return
+    PENDING_LINK.update(bridge=bridge_id, expected=fetched, seen=0,
+                        ts=time.time())
+    log("LINK_FORWARDED", "url=" + url, "bridge=" + str(bridge_id),
+        "count=" + str(fetched))
+    send(chat_id, "✅ post %d ခု ရပြီ။ တစ်ပုဒ်ချင်း မြန်မာလို ပြန်ရေးပြီး "
+                  "တင်မယ် — ခဏစောင့်ပါ။\n(ရပ်ချင်ရင် /stop ပို့ပါ)" % fetched)
 
 
 
@@ -538,6 +633,7 @@ HELP = (
     "🎬 Movie Repost Bot\n\n"
     "ဒီ bot ကို —\n"
     "• ဇာတ်ကား post ရဲ့ t.me link ပို့ပါ (ဥပမာ https://t.me/channel/123)\n"
+    "  → အဲ့ post ကနေ နောက်ထပ် post ၁၀၀ ခုအထိ ဆွဲပြီး တစ်ပုဒ်ချင်း တင်မယ်\n"
     "• ဒါမှမဟုတ် post ကို တိုက်ရိုက် forward ပေးပါ\n\n"
     "Bot က —\n"
     "• caption ကို မြန်မာလို လူတစ်ယောက်ပြောသလို ပြန်ရေးမယ်\n"
@@ -549,23 +645,41 @@ HELP = (
     "/start — ဒီအကူအညီ\n"
     "/id — chat id / target ကြည့်\n"
     "/links — လင့် ၃ ခု ကြည့်\n"
+    "/batch <n> — link တစ်ခုပို့ရင် ဆွဲမယ့် post အရေအတွက် (ယခု %d)\n"
+    "/stop — လက်ရှိ batch ကို ရပ်\n"
     "/test <စာသား> — ဘာသာပြန်ချက် preview (channel မတင်ဘူး)\n"
     "/test — post/link ကို reply လုပ်ပြီး preview ကြည့်"
 )
 
 
 def handle_command(msg, text):
+    global BATCH_COUNT
     chat_id = msg["chat"]["id"]
     parts = text.split(None, 1)
     cmd = parts[0].split("@")[0].lower()
     rest = parts[1].strip() if len(parts) > 1 else ""
     if cmd in ("/start", "/help"):
-        send(chat_id, HELP)
+        send(chat_id, HELP % BATCH_COUNT)
     elif cmd == "/id":
         send(chat_id, "chat_id=%s\nuser_id=%s\ntarget=%s" % (
             chat_id, (msg.get("from") or {}).get("id"), TARGET))
     elif cmd == "/links":
         send(chat_id, "\n".join(LINKS))
+    elif cmd == "/batch":
+        if rest.isdigit() and 1 <= int(rest) <= 200:
+            BATCH_COUNT = int(rest)
+            send(chat_id, "✅ link တစ်ခုပို့ရင် post %d ခုအထိ ဆွဲမယ်။"
+                 % BATCH_COUNT)
+        else:
+            send(chat_id, "အခု batch = %d။ ပြောင်းချင်ရင် /batch 50 လို့ ပို့ပါ "
+                          "(၁–၂၀၀)။" % BATCH_COUNT)
+    elif cmd == "/stop":
+        if PENDING_LINK.get("chat"):
+            PENDING_LINK["abort"] = True
+            PENDING_LINK["ts"] = time.time()
+            send(chat_id, "🛑 ရပ်လိုက်ပြီ — ကျန်တဲ့ post တွေ မတင်တော့ဘူး။")
+        else:
+            send(chat_id, "လုပ်နေတာ မရှိပါ။")
     elif cmd == "/test":
         target_msg = msg.get("reply_to_message") or msg
         source = rest or source_caption(target_msg)
@@ -594,6 +708,18 @@ def process_messages(messages, preview_only=False):
     pending_chat = PENDING_LINK.get("chat")
     from_link = bool(pending_chat)
     reply_chat = pending_chat or chat_id
+
+    # /stop was pressed: drop the rest of the batch silently.
+    if from_link and PENDING_LINK.get("abort"):
+        cleanup_forward(messages)
+        _batch_seen(len(messages))
+        if _batch_finished():
+            seen = int(PENDING_LINK.get("seen") or 0)
+            expected = int(PENDING_LINK.get("expected") or 0)
+            send(reply_chat, "🛑 ရပ်ပြီးပါပြီ (%d/%d)။" % (seen, expected))
+            clear_pending_link()
+        return
+
     source = source_caption(first, messages)
     log("PROCESS", "msgs=" + str(len(messages)), "src_chars=" + str(len(source)),
         "user=" + str((first.get("from") or {}).get("id")),
@@ -611,18 +737,34 @@ def process_messages(messages, preview_only=False):
         if not bot_can_post():
             send(reply_chat, "❌ ဒီ bot က target channel မှာ admin မဖြစ်သေးပါ။")
             return
+        # Space out channel posts so Telegram does not rate-limit us.
+        wait = POST_DELAY - (time.time() - _last_post[0])
+        if wait > 0:
+            time.sleep(wait)
         message_id = post_movie(messages, caption)
+        _last_post[0] = time.time()
         if message_id:
             link = target_link(message_id)
             log("POSTED", "msg_id=" + str(message_id))
-            send(reply_chat, "✅ တင်ပြီးပါပြီ။\n" + (link or ""))
+            if not from_link:
+                send(reply_chat, "✅ တင်ပြီးပါပြီ။\n" + (link or ""))
         else:
             log("POST_FAIL")
             send(reply_chat, "❌ Channel မှာ တင်မရပါ။ Bot admin right / media ပြန်စစ်ပါ။")
     finally:
         if from_link and not preview_only:
-            clear_pending_link()
             cleanup_forward(messages)
+            _batch_seen(len(messages))
+            seen = int(PENDING_LINK.get("seen") or 0)
+            expected = int(PENDING_LINK.get("expected") or 0)
+            if expected and seen and seen % 20 == 0 and seen < expected:
+                send(reply_chat, "📤 %d/%d တင်ပြီး..." % (seen, expected))
+            if _batch_finished():
+                send(reply_chat, "🎉 လင့်ထဲက post %d ခု အားလုံး တင်ပြီးပါပြီ။"
+                     % expected)
+                log("BATCH_DONE", "seen=" + str(seen),
+                    "expected=" + str(expected))
+                clear_pending_link()
 
 
 def is_allowed(msg):
@@ -648,7 +790,7 @@ def run():
         try:
             updates = api("getUpdates", {
                 "offset": offset,
-                "timeout": 25,
+                "timeout": 2 if pending else 25,
                 "allowed_updates": ["message"],
             }, timeout=60)
             rows = updates.get("result") or []
@@ -665,6 +807,10 @@ def run():
                 text = (msg.get("text") or "").strip()
                 if text.startswith("/"):
                     handle_command(msg, text)
+                    continue
+
+                if PENDING_LINK.get("abort") and is_movie_post(msg):
+                    process_messages([msg])
                     continue
 
                 link = extract_post_link(text)
@@ -696,13 +842,15 @@ def run():
                 entry = pending.pop(gid)
                 process_messages(entry["items"])
 
-            # Expire a link request that never produced a forwarded post.
+            # Expire a link request that never finished forwarding.
             if PENDING_LINK.get("chat") and (
                     time.time() - PENDING_LINK.get("ts", 0) > LINK_TIMEOUT):
                 user = PENDING_LINK["chat"]
+                seen = int(PENDING_LINK.get("seen") or 0)
+                expected = int(PENDING_LINK.get("expected") or 0)
                 clear_pending_link()
-                send(user, "⌛ လင့်ကို အချိန်ကျော်သွားလို့ ပယ်ဖျက်လိုက်တယ်။ "
-                           "ထပ်ပို့ပါ။")
+                send(user, "⌛ အချိန်ကျော်သွားလို့ ရပ်လိုက်တယ် (%d/%d)။ "
+                           "ထပ်ပို့ပါ။" % (seen, expected))
 
             if not rows:
                 time.sleep(1)
