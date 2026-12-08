@@ -1877,19 +1877,117 @@ async def bootstrap():
     await idle()
 
 
-def start_repost_bot():
-    """Start the optional repost bot thread (forwarded movie posts -> new channel)."""
+_TME_LINK_RE = re.compile(
+    r"t\.me/(?:c/(?P<priv>\d+)|(?P<user>[A-Za-z0-9_]+))/(?P<msg>\d+)", re.I)
+
+
+def _parse_tme_post(url):
+    m = _TME_LINK_RE.search(url or "")
+    if not m:
+        return None
+    if m.group("priv"):
+        return int("-100" + m.group("priv")), int(m.group("msg"))
+    return m.group("user"), int(m.group("msg"))
+
+
+async def _forward_link_to_repost_bot(url):
+    """Use the watcher user session to forward a t.me post into the repost bot DM."""
+    api_id, api_hash, session = _watch_credentials()
+    if not (api_id and api_hash and session):
+        return False, "watch session မရှိပါ"
+    parsed = _parse_tme_post(url)
+    if not parsed:
+        return False, "လင့်ပုံစံ မမှန်ပါ"
+    chat_ref, msg_id = parsed
+
+    from telethon import TelegramClient
+    from telethon.sessions import StringSession
+
+    acquired = False
+    client = TelegramClient(StringSession(session), api_id, api_hash)
+    try:
+        try:
+            await asyncio.wait_for(_watch_lock.acquire(), timeout=60)
+            acquired = True
+        except asyncio.TimeoutError:
+            return False, "watcher အလုပ်ရှုပ်နေတယ် — ခဏနေမှ ပြန်စမ်းပါ"
+        await client.connect()
+        if not await client.is_user_authorized():
+            return False, "watch session သက်တမ်းမရှိတော့ပါ"
+        me = await client.get_me()
+        bridge = "%s|%s" % (getattr(me, "id", 0),
+                            getattr(me, "username", "") or "")
+        try:
+            entity = await client.get_entity(chat_ref)
+        except Exception:
+            entity = chat_ref
+        msg = await client.get_messages(entity, ids=msg_id)
+        if not msg or getattr(msg, "empty", False):
+            return False, "post မတွေ့ပါ"
+        msgs = [msg]
+        grouped = getattr(msg, "grouped_id", None)
+        if grouped:
+            around = await client.get_messages(
+                entity, min_id=max(1, msg.id - 12), max_id=msg.id + 12)
+            same = [m for m in around
+                    if getattr(m, "grouped_id", None) == grouped]
+            if same:
+                msgs = sorted(same, key=lambda m: m.id)
+        bot_entity = await client.get_entity(
+            os.environ.get("REPOST_BOT_USERNAME", "@movierecapbot_bot").strip())
+        try:
+            await client.forward_messages(
+                bot_entity, [m.id for m in msgs], from_peer=entity)
+        except Exception:
+            media = [m.media for m in msgs if getattr(m, "media", None)]
+            if not media:
+                raise
+            caption = next((m.message for m in msgs
+                            if getattr(m, "message", "")), "")
+            await client.send_file(
+                bot_entity, media if len(media) > 1 else media[0],
+                caption=caption)
+        return True, bridge
+    except Exception as exc:
+        logger.warning("repost link forward: %s: %s",
+                       type(exc).__name__, str(exc)[:120])
+        return False, type(exc).__name__
+    finally:
+        try:
+            await client.disconnect()
+        except Exception:
+            pass
+        if acquired:
+            _watch_lock.release()
+
+
+def _repost_link_fetcher(loop, url):
+    try:
+        fut = asyncio.run_coroutine_threadsafe(
+            _forward_link_to_repost_bot(url), loop)
+        return fut.result(timeout=180)
+    except Exception as exc:
+        logger.warning("repost link fetcher: %s", type(exc).__name__)
+        return False, type(exc).__name__
+
+
+def start_repost_bot(loop=None):
+    """Start the optional repost bot thread (link/forwarded movie posts -> new channel)."""
     if not os.environ.get("REPOST_BOT_TOKEN", "").strip():
         logger.info("repost bot: REPOST_BOT_TOKEN not set — disabled")
         return
     try:
         import repost_bot
+        if loop is not None:
+            repost_bot.configure_link_fetcher(
+                lambda url: _repost_link_fetcher(loop, url))
         threading.Thread(
             target=repost_bot.run, name="repost-bot", daemon=True
         ).start()
         logger.info(
-            "repost bot: thread started (target=%s)",
+            "repost bot: thread started (target=%s, links=%s)",
             os.environ.get("REPOST_TARGET_CHANNEL", "?"),
+            "enabled" if loop is not None else "disabled",
         )
     except Exception as e:
         logger.error(f"repost bot: failed to start: {type(e).__name__}: {e}")
@@ -1903,9 +2001,9 @@ if __name__ == "__main__":
     if not FILTER_CHANNEL:
         raise SystemExit("FILTER_CHANNEL env var required (target DB channel for saving)")
     threading.Thread(target=run_web, daemon=True).start()
-    start_repost_bot()
-    logger.info("Starting Movie Vault Bot...")
     loop = asyncio.get_event_loop()
+    start_repost_bot(loop)
+    logger.info("Starting Movie Vault Bot...")
     loop.run_until_complete(bootstrap())
 
 

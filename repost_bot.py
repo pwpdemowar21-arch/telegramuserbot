@@ -72,6 +72,31 @@ LATIN_RE = re.compile(r"[A-Za-z]+")
 SPACE_RE = re.compile(r"[ \t]+")
 NEWLINE_RE = re.compile(r"\n{3,}")
 
+POST_LINK_RE = re.compile(
+    r"(?:https?://)?(?:t\.me|telegram\.me)/"
+    r"(?:c/(?P<priv>\d+)|(?P<user>[A-Za-z0-9_]+))/(?P<msg>\d+)",
+    re.I,
+)
+TG_LINK_RE = re.compile(
+    r"tg://resolve\?domain=(?P<user>[A-Za-z0-9_]+)(?:&(?:amp;)?post=(?P<msg>\d+))?",
+    re.I,
+)
+
+
+def extract_post_link(text):
+    """Return a canonical t.me post URL from a user message, or ''."""
+    text = text or ""
+    m = POST_LINK_RE.search(text)
+    if m:
+        if m.group("priv"):
+            return "https://t.me/c/%s/%s" % (m.group("priv"), m.group("msg"))
+        return "https://t.me/%s/%s" % (m.group("user"), m.group("msg"))
+    m = TG_LINK_RE.search(text)
+    if m and m.group("msg"):
+        return "https://t.me/%s/%s" % (m.group("user"), m.group("msg"))
+    return ""
+
+
 SYSTEM_PROMPT = """You are a Myanmar (Burmese) movie promoter writing a Telegram post.
 You receive a Chinese movie caption. Rewrite it completely in natural Burmese as if you are
 personally recommending the movie to a friend. Do not translate word by word.
@@ -250,6 +275,53 @@ def is_movie_post(msg):
     return False
 
 
+# --- link bridge (userbot fetches a t.me post and forwards it to this bot) ---
+LINK_FETCHER = None
+PENDING_LINK = {"chat": None, "ts": 0.0, "url": "", "bridge": None}
+LINK_TIMEOUT = 180
+
+
+def configure_link_fetcher(fetcher):
+    """main.py passes a sync callable(url) -> (ok, info)."""
+    global LINK_FETCHER
+    LINK_FETCHER = fetcher
+
+
+def clear_pending_link():
+    PENDING_LINK.update(chat=None, ts=0.0, url="", bridge=None)
+
+
+def handle_link(msg, url):
+    chat_id = msg["chat"]["id"]
+    if LINK_FETCHER is None:
+        send(chat_id, "❌ လင့်ကနေ ဖတ်ဖို့ userbot session မရှိပါ။\n"
+                      "Post ကို တိုက်ရိုက် forward ပေးပါ။")
+        return
+    if PENDING_LINK.get("chat") and (
+            time.time() - PENDING_LINK.get("ts", 0) < LINK_TIMEOUT):
+        send(chat_id, "⏳ အရင်ပို့တဲ့ လင့် မပြီးသေးပါ။ ခဏစောင့်ပြီး ထပ်ပို့ပါ။")
+        return
+    clear_pending_link()
+    PENDING_LINK.update(chat=chat_id, ts=time.time(), url=url)
+    send(chat_id, "🔎 လင့်ကနေ ဇာတ်ကားကို ရှာနေတယ်...")
+    try:
+        ok, info = LINK_FETCHER(url)
+    except Exception as exc:
+        ok, info = False, type(exc).__name__
+    if not ok:
+        clear_pending_link()
+        send(chat_id, "❌ လင့်ကနေ မရနိုင်ပါ — " + str(info)[:120])
+        return
+    # info is "id|username" of the userbot that forwarded the post
+    try:
+        bridge_id = int(str(info).split("|")[0])
+    except (TypeError, ValueError):
+        bridge_id = None
+    PENDING_LINK["bridge"] = bridge_id
+    log("LINK_FORWARDED", "url=" + url, "bridge=" + str(bridge_id))
+
+
+
 def source_caption(msg, all_messages=None):
     for item in (all_messages or [msg]):
         text = item.get("caption") or item.get("text") or ""
@@ -396,7 +468,9 @@ def post_movie(messages, caption):
 
 HELP = (
     "🎬 Movie Repost Bot\n\n"
-    "ဒီ bot ကို movie post တစ်ခု (ပုံ/ဗီဒီယို + caption) forward ပေးပါ။\n"
+    "ဒီ bot ကို —\n"
+    "• ဇာတ်ကား post ရဲ့ t.me link ပို့ပါ (ဥပမာ https://t.me/channel/123)\n"
+    "• ဒါမှမဟုတ် post ကို တိုက်ရိုက် forward ပေးပါ\n\n"
     "Bot က —\n"
     "• caption ကို မြန်မာလို လူတစ်ယောက်ပြောသလို ပြန်ရေးမယ်\n"
     "• တရုတ်စာလုံး အားလုံး ဖျက်မယ်\n"
@@ -408,7 +482,7 @@ HELP = (
     "/id — chat id / target ကြည့်\n"
     "/links — လင့် ၃ ခု ကြည့်\n"
     "/test <စာသား> — ဘာသာပြန်ချက် preview (channel မတင်ဘူး)\n"
-    "/test — post forward ပြီး preview ကြည့်"
+    "/test — post/link ကို reply လုပ်ပြီး preview ကြည့်"
 )
 
 
@@ -436,40 +510,61 @@ def handle_command(msg, text):
         send(chat_id, "မသိတဲ့ command။ /start ပို့ကြည့်ပါ။")
 
 
+def cleanup_forward(messages):
+    """Remove the bridge-forwarded copies from the bot DM after posting."""
+    for m in messages:
+        api("deleteMessage", {
+            "chat_id": m["chat"]["id"],
+            "message_id": m["message_id"],
+        }, timeout=20)
+
+
 def process_messages(messages, preview_only=False):
     messages = sorted(messages, key=lambda m: m.get("message_id", 0))
     first = messages[0]
     chat_id = first["chat"]["id"]
+    pending_chat = PENDING_LINK.get("chat")
+    from_link = bool(pending_chat)
+    reply_chat = pending_chat or chat_id
     source = source_caption(first, messages)
     log("PROCESS", "msgs=" + str(len(messages)), "src_chars=" + str(len(source)),
-        "user=" + str((first.get("from") or {}).get("id")))
-    if not preview_only:
-        send(chat_id, "⏳ လက်ခံရပြီ — မြန်မာလို ပြန်ရေးနေတယ်...")
-    caption = build_caption(source)
-    if not caption:
-        send(chat_id, "❌ ဘာသာပြန် မရပါ။ ခဏနေရင် ထပ်စမ်းပါ။")
-        return
-    if preview_only:
-        send(chat_id, "PREVIEW (channel မတင်ရသေးဘူး):\n\n" + caption)
-        return
-    if not bot_can_post():
-        send(chat_id, "❌ ဒီ bot က target channel မှာ admin မဖြစ်သေးပါ။")
-        return
-    message_id = post_movie(messages, caption)
-    if message_id:
-        link = target_link(message_id)
-        log("POSTED", "msg_id=" + str(message_id))
-        send(chat_id, "✅ တင်ပြီးပါပြီ။\n" + (link or ""))
-    else:
-        log("POST_FAIL")
-        send(chat_id, "❌ Channel မှာ တင်မရပါ။ Bot admin right / media ပြန်စစ်ပါ။")
+        "user=" + str((first.get("from") or {}).get("id")),
+        "via=" + ("link" if from_link else "forward"))
+    try:
+        if not preview_only and not from_link:
+            send(reply_chat, "⏳ လက်ခံရပြီ — မြန်မာလို ပြန်ရေးနေတယ်...")
+        caption = build_caption(source)
+        if not caption:
+            send(reply_chat, "❌ ဘာသာပြန် မရပါ။ ခဏနေရင် ထပ်စမ်းပါ။")
+            return
+        if preview_only:
+            send(reply_chat, "PREVIEW (channel မတင်ရသေးဘူး):\n\n" + caption)
+            return
+        if not bot_can_post():
+            send(reply_chat, "❌ ဒီ bot က target channel မှာ admin မဖြစ်သေးပါ။")
+            return
+        message_id = post_movie(messages, caption)
+        if message_id:
+            link = target_link(message_id)
+            log("POSTED", "msg_id=" + str(message_id))
+            send(reply_chat, "✅ တင်ပြီးပါပြီ။\n" + (link or ""))
+        else:
+            log("POST_FAIL")
+            send(reply_chat, "❌ Channel မှာ တင်မရပါ။ Bot admin right / media ပြန်စစ်ပါ။")
+    finally:
+        if from_link and not preview_only:
+            clear_pending_link()
+            cleanup_forward(messages)
 
 
 def is_allowed(msg):
     if not ALLOWED_USERS:
         return True
     user_id = (msg.get("from") or {}).get("id")
-    return user_id in ALLOWED_USERS
+    if user_id in ALLOWED_USERS:
+        return True
+    bridge = PENDING_LINK.get("bridge")
+    return bool(bridge and user_id == bridge)
 
 
 def run():
@@ -504,10 +599,15 @@ def run():
                     handle_command(msg, text)
                     continue
 
+                link = extract_post_link(text)
+                if link and not media_items(msg) and not is_movie_post(msg):
+                    handle_link(msg, link)
+                    continue
+
                 if not is_movie_post(msg):
                     send(msg["chat"]["id"],
-                         "Movie post (ပုံ/ဗီဒီယို + caption) ကို forward ပေးပါ။\n"
-                         "/start ကြည့်ပါ။")
+                         "ဇာတ်ကား post ရဲ့ t.me link ပို့ပါ ဒါမှမဟုတ် "
+                         "post ကို forward ပေးပါ။\n/start ကြည့်ပါ။")
                     continue
 
                 group_id = msg.get("media_group_id")
@@ -521,11 +621,20 @@ def run():
                 process_messages([msg])
 
             # Flush album buffers after a short quiet period.
+            wait = 3.0 if PENDING_LINK.get("chat") else 1.5
             ready = [gid for gid, e in pending.items()
-                     if time.time() - e["ts"] >= 1.5]
+                     if time.time() - e["ts"] >= wait]
             for gid in ready:
                 entry = pending.pop(gid)
                 process_messages(entry["items"])
+
+            # Expire a link request that never produced a forwarded post.
+            if PENDING_LINK.get("chat") and (
+                    time.time() - PENDING_LINK.get("ts", 0) > LINK_TIMEOUT):
+                user = PENDING_LINK["chat"]
+                clear_pending_link()
+                send(user, "⌛ လင့်ကို အချိန်ကျော်သွားလို့ ပယ်ဖျက်လိုက်တယ်။ "
+                           "ထပ်ပို့ပါ။")
 
             if not rows:
                 time.sleep(1)
