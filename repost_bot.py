@@ -71,6 +71,11 @@ MENTION_RE = re.compile(r"@[A-Za-z0-9_]{3,}")
 LATIN_RE = re.compile(r"[A-Za-z]+")
 SPACE_RE = re.compile(r"[ \t]+")
 NEWLINE_RE = re.compile(r"\n{3,}")
+REFUSAL_RE = re.compile(
+    r"sorry|can'?t help|cannot help|unable to|not able to|i can'?t|i cannot|"
+    r"မတင်နိုင်ပါ|မလုပ်နိုင်ပါ|မကူညီနိုင်|ငြင်းပယ်|ခွင့်မလွှတ်|မဖြစ်နိုင်ပါ",
+    re.I,
+)
 
 POST_LINK_RE = re.compile(
     r"(?:https?://)?(?:t\.me|telegram\.me)/"
@@ -111,6 +116,10 @@ Strict rules:
 - Keep the useful details: title, year, genre, quality, and an exciting story hook.
 - Sound like a real person talking enthusiastically to another person.
 - Keep it under 700 characters. End with a short invitation to watch.
+- If the source caption contains adult / explicit sexual wording, do NOT repeat or translate
+  those explicit words. Treat it as an 18+ mature drama and describe it tastefully
+  (romance, suspense, family conflict) instead.
+- Never refuse and never reply in English. Always produce the Burmese promotional caption.
 """
 
 
@@ -168,6 +177,7 @@ def clean_burmese(text):
     text = MENTION_RE.sub(" ", text)
     text = CJK_RE.sub(" ", text)
     text = LATIN_RE.sub(" ", text)
+    text = text.replace("#", " ")
     text = re.sub(r"[*_~`|<>\[\]{}]+", " ", text)
     text = SPACE_RE.sub(" ", text)
     text = re.sub(r" +([။၊,.;:!?%\)\]])", r"\1", text)
@@ -183,7 +193,20 @@ def clean_burmese(text):
     return text
 
 
-def _chat_completion(url, key, model, source):
+def looks_refusal(text):
+    """True when the model output is a refusal or an unusable stub."""
+    raw = (text or "").strip()
+    if not raw:
+        return True
+    if REFUSAL_RE.search(raw):
+        return True
+    if len(raw) < 80 and "။" not in raw:
+        return True
+    return False
+
+
+def _chat_completion(url, key, model, source, max_tokens=3000,
+                     reasoning_effort=None):
     payload = {
         "model": model,
         "messages": [
@@ -191,8 +214,10 @@ def _chat_completion(url, key, model, source):
             {"role": "user", "content": source},
         ],
         "temperature": 0.7,
-        "max_tokens": 1200,
+        "max_tokens": max_tokens,
     }
+    if reasoning_effort:
+        payload["reasoning_effort"] = reasoning_effort
     req = urllib.request.Request(
         url,
         data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
@@ -208,8 +233,48 @@ def _chat_completion(url, key, model, source):
         data = json.loads(res.read().decode("utf-8") or "{}")
     choices = data.get("choices") or []
     if not choices:
-        return ""
-    return (choices[0].get("message") or {}).get("content", "") or ""
+        return "", {"finish": "no_choice", "len": 0}
+    choice = choices[0]
+    content = (choice.get("message") or {}).get("content") or ""
+    meta = {
+        "finish": choice.get("finish_reason"),
+        "len": len(content),
+    }
+    return content, meta
+
+
+def _provider_attempts(source):
+    """(name, callable) pairs, best model first, incl. fallback models."""
+    attempts = []
+    if GROQ_KEY:
+        groq_models = [
+            (GROQ_MODEL, 3000, "low"),
+            # one retry: the same model sometimes refuses at random
+            (GROQ_MODEL, 3000, "low"),
+            ("openai/gpt-oss-20b", 3000, "low"),
+            # qwen's free tier caps output tokens per minute, keep it small
+            ("qwen/qwen3.8-27b", 900, None),
+        ]
+        seen = set()
+        for model, max_tokens, effort in groq_models:
+            if not model or (model, max_tokens) in seen:
+                continue
+            seen.add((model, max_tokens))
+
+            def call(_m=model, _t=max_tokens, _e=effort, _s=source):
+                return _chat_completion(
+                    "https://api.groq.com/openai/v1/chat/completions",
+                    GROQ_KEY, _m, _s, max_tokens=_t, reasoning_effort=_e)
+            call.model = model
+            attempts.append(("groq", call))
+    if OPENROUTER_KEY:
+        def call(_s=source):
+            return _chat_completion(
+                "https://openrouter.ai/api/v1/chat/completions",
+                OPENROUTER_KEY, OPENROUTER_MODEL, _s, max_tokens=1200)
+        call.model = OPENROUTER_MODEL
+        attempts.append(("openrouter", call))
+    return attempts
 
 
 def rewrite_burmese(source):
@@ -217,33 +282,27 @@ def rewrite_burmese(source):
     if not source:
         return ""
     errors = []
-    providers = []
-    if GROQ_KEY:
-        providers.append((
-            "groq",
-            lambda: _chat_completion(
-                "https://api.groq.com/openai/v1/chat/completions",
-                GROQ_KEY, GROQ_MODEL, source),
-        ))
-    if OPENROUTER_KEY:
-        providers.append((
-            "openrouter",
-            lambda: _chat_completion(
-                "https://openrouter.ai/api/v1/chat/completions",
-                OPENROUTER_KEY, OPENROUTER_MODEL, source),
-        ))
-    for name, call in providers:
+    for name, call in _provider_attempts(source):
+        model = getattr(call, "model", "?")
         try:
-            raw = call()
+            raw, meta = call()
             out = clean_burmese(raw)
-            if out:
-                log("REWRITE_OK", name, "chars=" + str(len(out)))
+            refusal = looks_refusal(raw) or (
+                bool(out) and looks_refusal(out) and len(out) < 200)
+            if out and not refusal:
+                log("REWRITE_OK", name, "model=" + model,
+                    "finish=" + str(meta.get("finish")),
+                    "raw=" + str(meta.get("len")), "chars=" + str(len(out)))
                 return out
-            errors.append(name + ":empty")
+            reason = "refusal" if refusal else (meta.get("finish") or "empty")
+            errors.append("%s/%s:%s" % (name, model, reason))
+            log("REWRITE_REFUSED" if refusal else "REWRITE_EMPTY",
+                name, "model=" + model, "finish=" + str(meta.get("finish")),
+                "raw=" + str(meta.get("len")))
         except urllib.error.HTTPError as exc:
-            errors.append(name + ":http" + str(exc.code))
+            errors.append("%s/%s:http%s" % (name, model, exc.code))
         except Exception as exc:
-            errors.append(name + ":" + type(exc).__name__)
+            errors.append("%s/%s:%s" % (name, model, type(exc).__name__))
     log("REWRITE_FAIL", ",".join(errors) or "no_provider")
     return ""
 
