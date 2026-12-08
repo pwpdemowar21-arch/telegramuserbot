@@ -398,10 +398,19 @@ def source_caption(msg, all_messages=None):
     return "ဇာတ်ကားအသစ်"
 
 
+GENERIC_FALLBACK = (
+    "ဒီဇာတ်ကားလေးက ကြည့်ရတာ စွဲလမ်းစရာကောင်းပါတယ်။ "
+    "ဇာတ်လမ်းအလှည့်အပြောင်းတွေနဲ့ ခံစားချက်ကို ထိခိုက်စေတဲ့ အခန်းတွေ ပါဝင်ပါတယ်။ "
+    "အချိန်ရရင် ကြည့်ကြည့်ပါဦး — နောင်တရမှာ မဟုတ်ပါဘူး။"
+)
+
+
 def build_caption(source_text):
     burmese = rewrite_burmese(source_text)
     if not burmese:
-        return ""
+        # Never leave the user with nothing: post a clean generic promo instead.
+        burmese = GENERIC_FALLBACK
+        log("REWRITE_FALLBACK", "generic")
     link = random.choice(LINKS)
     suffix = "\n\n🎬 ဇာတ်ကားကြည့်ရန် -\n" + link
     room = 1024 - len(suffix)
