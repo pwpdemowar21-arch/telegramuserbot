@@ -78,6 +78,39 @@ DELAY = float(os.environ.get("DELAY", "2.0"))
 CONFIRM_TIMEOUT = float(os.environ.get("CONFIRM_TIMEOUT", "420"))
 MAX_SEEN_KEYS = int(os.environ.get("MAX_SEEN_KEYS", "3000"))
 TMDB_API_KEY = os.environ.get("TMDB_API_KEY", "").strip()
+GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
+GROQ_MODEL = os.environ.get("WATCH_GROQ_MODEL", "openai/gpt-oss-120b")
+
+# Channels that must be backfilled from their oldest post, newest-last.
+# They are processed like normal sources once the backfill cursor is done.
+BACKFILL_SOURCES = [
+    s.strip()
+    for s in os.environ.get("BACKFILL_SOURCES", "").split(",")
+    if s.strip()
+]
+BACKFILL_PER_RUN = int(os.environ.get("BACKFILL_PER_RUN", "10"))
+BACKFILL_SCAN_LIMIT = int(os.environ.get("BACKFILL_SCAN_LIMIT", "400"))
+BURMESE_RE = re.compile(r"[\u1000-\u109f]")
+LATIN_RE = re.compile(r"[A-Za-z]")
+
+
+def _norm_source(value) -> str:
+    text = str(value or "").strip().lower()
+    text = re.sub(r"^https?://t\.me/", "", text)
+    text = re.sub(r"^t\.me/", "", text)
+    return text.lstrip("@").rstrip("/")
+
+
+BACKFILL_LABELS = {_norm_source(s) for s in BACKFILL_SOURCES}
+
+
+def is_backfill_source(label, source) -> bool:
+    if not BACKFILL_LABELS:
+        return False
+    names = {_norm_source(label),
+             _norm_source(getattr(source, "username", ""))}
+    return bool(names & BACKFILL_LABELS)
+
 HOMIE_LIST_URLS = tuple(
     "https://www.homietv.com/movies/pages/%d" % n for n in (1, 2, 3, 4)
 )
@@ -434,10 +467,36 @@ def clean_synopsis(text: str, title: str = "") -> str:
 # Local state
 # ---------------------------------------------------------------------------
 
+_STATE_DB = [None, False]
+
+
+def _state_db():
+    """MongoDB handle for the watcher state, or None when not configured."""
+    if _STATE_DB[1]:
+        return _STATE_DB[0]
+    _STATE_DB[1] = True
+    uri = os.environ.get("MONGODB_URI", "").strip()
+    if not uri:
+        return None
+    try:
+        from pymongo import MongoClient
+
+        client = MongoClient(uri, serverSelectionTimeoutMS=5000)
+        try:
+            db = client.get_default_database()
+        except Exception:
+            db = None
+        _STATE_DB[0] = db or client["movie_filter"]
+    except Exception:
+        _STATE_DB[0] = None
+    return _STATE_DB[0]
+
+
 class State:
     def __init__(self, path):
         self.path = path
-        self.data = {"last_ids": {}, "seen_keys": []}
+        self.data = {"last_ids": {}, "seen_keys": [],
+                     "backfill_ids": {}, "backfill_done": []}
         try:
             with open(path, "r", encoding="utf-8") as fh:
                 loaded = json.load(fh)
@@ -445,10 +504,25 @@ class State:
                 self.data.update(loaded)
         except Exception:
             pass
+        # Render's disk is ephemeral; keep the cursors in MongoDB too so a
+        # redeploy does not restart the backfill from the oldest post.
+        db = _state_db()
+        if db is not None:
+            try:
+                doc = db["watcher_state"].find_one({"_id": "main"})
+                saved = (doc or {}).get("data")
+                if isinstance(saved, dict):
+                    self.data.update(saved)
+            except Exception:
+                pass
         if not isinstance(self.data.get("last_ids"), dict):
             self.data["last_ids"] = {}
         if not isinstance(self.data.get("seen_keys"), list):
             self.data["seen_keys"] = []
+        if not isinstance(self.data.get("backfill_ids"), dict):
+            self.data["backfill_ids"] = {}
+        if not isinstance(self.data.get("backfill_done"), list):
+            self.data["backfill_done"] = []
 
     def last_id(self, key: str) -> int:
         try:
@@ -459,6 +533,23 @@ class State:
     def set_last_id(self, key: str, msg_id: int) -> None:
         if msg_id > self.last_id(key):
             self.data["last_ids"][key] = int(msg_id)
+
+    def backfill_id(self, key: str) -> int:
+        try:
+            return int(self.data["backfill_ids"].get(key, 0))
+        except (TypeError, ValueError):
+            return 0
+
+    def set_backfill_id(self, key: str, msg_id: int) -> None:
+        if int(msg_id) >= self.backfill_id(key):
+            self.data["backfill_ids"][key] = int(msg_id)
+
+    def backfill_done(self, key: str) -> bool:
+        return key in self.data["backfill_done"]
+
+    def mark_backfill_done(self, key: str) -> None:
+        if key not in self.data["backfill_done"]:
+            self.data["backfill_done"].append(key)
 
     def seen(self, key: str) -> bool:
         return bool(key) and key in self.data["seen_keys"]
@@ -474,23 +565,39 @@ class State:
         with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(self.data, fh, ensure_ascii=False, indent=2)
         os.replace(tmp, self.path)
+        db = _state_db()
+        if db is not None:
+            try:
+                db["watcher_state"].replace_one(
+                    {"_id": "main"},
+                    {"_id": "main", "data": self.data},
+                    upsert=True,
+                )
+            except Exception:
+                pass
 
 
 # ---------------------------------------------------------------------------
 # Source grouping
 # ---------------------------------------------------------------------------
 
-async def collect_groups(client, entity, last_id: int, limit: int = None):
+async def collect_groups(client, entity, last_id: int, limit: int = None,
+                         after=SCAN_AFTER, reverse: bool = False,
+                         stats: dict = None):
     groups = []
     by_group = {}
-    async for msg in client.iter_messages(entity, min_id=last_id, limit=limit or SCAN_LIMIT):
+    cap = limit or SCAN_LIMIT
+    raw = 0
+    async for msg in client.iter_messages(
+            entity, min_id=last_id, reverse=reverse, limit=cap):
+        raw += 1
         if isinstance(msg, MessageService):
             continue
         when = getattr(msg, "date", None)
-        if when is not None:
+        if after is not None and when is not None:
             if when.tzinfo is None:
                 when = when.replace(tzinfo=timezone.utc)
-            if when.astimezone(MMT) < SCAN_AFTER:
+            if when.astimezone(MMT) < after:
                 continue
         gid = getattr(msg, "grouped_id", None)
         if gid:
@@ -500,6 +607,9 @@ async def collect_groups(client, entity, last_id: int, limit: int = None):
             by_group[gid].append(msg)
         else:
             groups.append([msg])
+    if stats is not None:
+        stats["raw"] = raw
+        stats["limit"] = cap
     return groups
 
 
@@ -555,9 +665,16 @@ def combine_photo_video_groups(groups):
     return merged
 
 
-async def group_messages(client, source, last_id: int):
+async def group_messages(client, source, last_id: int, backfill: bool = False,
+                         stats: dict = None):
+    if backfill:
+        return combine_photo_video_groups(
+            await collect_groups(client, source, last_id,
+                                 limit=BACKFILL_SCAN_LIMIT,
+                                 after=None, reverse=True, stats=stats)
+        )
     return combine_photo_video_groups(
-        await collect_groups(client, source, last_id)
+        await collect_groups(client, source, last_id, stats=stats)
     )
 
 
@@ -1432,10 +1549,84 @@ async def tmdb_movie(title: str):
     return data
 
 
+def _groq_translate(text: str) -> str:
+    """Translate an English synopsis to Burmese with Groq (blocking)."""
+    if not GROQ_API_KEY:
+        return ""
+    payload = {
+        "model": GROQ_MODEL,
+        "messages": [
+            {"role": "system", "content":
+                "You are a professional Burmese translator for movie "
+                "captions. Translate the English movie synopsis into "
+                "clear, natural Burmese. Keep character names in Burmese "
+                "transliteration. Output ONLY the Burmese translation, "
+                "no English, no notes, no quotes."},
+            {"role": "user", "content": text[:4000]},
+        ],
+        "temperature": 0.3,
+        "max_tokens": 900,
+    }
+    headers = {
+        "Authorization": "Bearer " + GROQ_API_KEY,
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+    }
+    last_exc = None
+    for attempt in range(2):
+        try:
+            res = requests.post(
+                "https://api.groq.com/openai/v1/chat/completions",
+                headers=headers, json=payload, timeout=90)
+            if res.status_code == 429 and attempt == 0:
+                wait = 0
+                try:
+                    wait = int(res.headers.get("Retry-After") or 0)
+                except Exception:
+                    wait = 0
+                time.sleep(min(wait or 15, 60))
+                continue
+            res.raise_for_status()
+            data = res.json() or {}
+            choices = data.get("choices") or [{}]
+            message = choices[0].get("message") or {}
+            return str(message.get("content") or "").strip()
+        except Exception as exc:
+            last_exc = exc
+            if attempt == 0:
+                time.sleep(3)
+    if last_exc:
+        raise last_exc
+    return ""
+
+
+async def translate_synopsis(text: str) -> str:
+    """Return a Burmese synopsis; translate English input, pass Burmese through."""
+    text = (text or "").strip()
+    if not text:
+        return ""
+    if BURMESE_RE.search(text):
+        return text
+    if not GROQ_API_KEY:
+        return text
+    try:
+        out = await asyncio.to_thread(_groq_translate, text)
+    except Exception as exc:
+        log("synopsis translate failed: " + safe_err(exc))
+        return text
+    out = re.sub(r"^(translation|burmese)\s*:\s*", "", out, flags=re.I)
+    out = out.strip().strip('"').strip("“”").strip()
+    if len(out) >= 20 and BURMESE_RE.search(out):
+        log("ဇာတ်ညွှန်း မြန်မာလို ဘာသာပြန်ပြီး")
+        return out
+    log("ဇာတ်ညွှန်း ဘာသာပြန် မရ — မူရင်းအတိုင်း")
+    return text
+
+
 async def resolve_synopsis(client, title: str, source_synopsis: str):
     syn = clean_synopsis(source_synopsis, title)
     if len(syn) >= 40:
-        return syn, "source"
+        return await translate_synopsis(syn), "source"
     log("ဇာတ်ညွှန်း ရင်းမြစ်မှာ မရှိသေး — fallback ရှာပါမယ်")
     for label, lookup in (("HomieTV", homietv_lookup), ("TMDB", tmdb_lookup)):
         try:
@@ -1444,7 +1635,7 @@ async def resolve_synopsis(client, title: str, source_synopsis: str):
             log(label + " lookup error: " + safe_err(exc))
             found = ""
         if len(found) >= 40:
-            return found, label
+            return await translate_synopsis(found), label
     return "", "none"
 
 
@@ -1572,6 +1763,8 @@ async def scan_once(client, state: State, dry_run: bool) -> None:
     target_index = await load_index(client, TARGET_CHANNEL, TARGET_SCAN_LIMIT)
     dm_index = await load_confirmed_dm_index(client, bot, DM_SCAN_LIMIT)
 
+    backfill_budget = [BACKFILL_PER_RUN]
+
     for raw in SOURCES:
         label = raw
         try:
@@ -1582,17 +1775,43 @@ async def scan_once(client, state: State, dry_run: bool) -> None:
 
         title = getattr(source, "title", label)
         key = str(getattr(source, "id", raw))
-        last_id = state.last_id(key)
-        if SCAN_AFTER:
-            # Date filter is authoritative — rescan the window even if a
-            # previous run advanced last_id past a failed/partial post.
-            last_id = 0
-        log(f"== {title}: scan id > {last_id} (after {SCAN_AFTER.date()})")
+        backfill = is_backfill_source(label, source) and not state.backfill_done(key)
 
-        groups = await group_messages(client, source, last_id)
+        if backfill:
+            if backfill_budget[0] <= 0:
+                log(f"== {title}: backfill quota ပြည့်ပြီ — နောက်တစ်ခေါက်ကျမယ်")
+                continue
+            last_id = state.backfill_id(key)
+            log(f"== {title}: BACKFILL oldest-first id > {last_id} "
+                f"(quota {backfill_budget[0]})")
+        else:
+            last_id = state.last_id(key)
+            if SCAN_AFTER:
+                # Date filter is authoritative — rescan the window even if a
+                # previous run advanced last_id past a failed/partial post.
+                last_id = 0
+            log(f"== {title}: scan id > {last_id} (after {SCAN_AFTER.date()})")
+
+        stats = {}
+        groups = await group_messages(client, source, last_id,
+                                      backfill=backfill, stats=stats)
         if not groups:
             log("   အသစ်မရှိပါ")
+            if backfill and not dry_run:
+                reached_end = stats.get("raw", 0) < stats.get("limit", 1)
+                if reached_end:
+                    state.mark_backfill_done(key)
+                    state.set_last_id(key, state.backfill_id(key))
+                    log(f"   BACKFILL_DONE {title}: အားလုံး ကုန်ပါပြီ")
+                    state.save()
             continue
+
+        def advance(gid):
+            """Move the right cursor: backfill cursor or normal scan cursor."""
+            if backfill:
+                state.set_backfill_id(key, gid)
+            else:
+                state.set_last_id(key, gid)
 
         if needs_homie(label):
             # Warm HomieTV in parallel for the movies that survive the cheap
@@ -1618,6 +1837,7 @@ async def scan_once(client, state: State, dry_run: bool) -> None:
             if warm:
                 await prefetch_homie(warm[:15])
 
+        stalled = False
         for group in groups:
             gid = max(m.id for m in group)
             quick_cap = next(
@@ -1632,7 +1852,7 @@ async def scan_once(client, state: State, dry_run: bool) -> None:
             ):
                 log(f"   SKIP {gid}: ပြီးသား (quick)")
                 if not dry_run:
-                    state.set_last_id(key, gid)
+                    advance(gid)
                 continue
 
             item, reason = await build_item(client, label, source, group)
@@ -1650,37 +1870,39 @@ async def scan_once(client, state: State, dry_run: bool) -> None:
                     for token in ("series", "forwarding disabled", "no title", "ကြော်ငြာ")
                 )
                 if not dry_run and permanent:
-                    state.set_last_id(key, gid)
+                    advance(gid)
                     skipped_cap = next(
                         (m.message for m in group if getattr(m, "message", "")), ""
                     )
                     state.mark([match_key(caption_title(skipped_cap))])
+                elif not dry_run:
+                    stalled = True
                 continue
 
             if any(state.seen(k) for k in title_keys) or any(state.seen(s) for s in item["sigs"]):
                 log(f"   SKIP {gid}: local state မှာ ပြီးပြီး")
                 if not dry_run:
-                    state.set_last_id(key, gid)
+                    advance(gid)
                     state.mark(keys)
                 continue
 
             if any(k in saved_titles for k in title_keys):
                 log(f"   SKIP {gid}: Saved Messages မှာ ပို့ပြီးသား")
                 if not dry_run:
-                    state.set_last_id(key, gid)
+                    advance(gid)
                     state.mark(keys)
                 continue
 
             if any(in_index(target_index, k, item["sigs"]) for k in title_keys):
                 log(f"   SKIP {gid}: ချန်နယ်မှာ တင်ထားပီးသား")
                 if not dry_run:
-                    state.set_last_id(key, gid)
+                    advance(gid)
                     state.mark(keys)
                 continue
             if any(in_index(dm_index, k, item["sigs"]) for k in title_keys):
                 log(f"   SKIP {gid}: bot DM မှာ ပို့ပြီးသား")
                 if not dry_run:
-                    state.set_last_id(key, gid)
+                    advance(gid)
                     state.mark(keys)
                 continue
 
@@ -1709,7 +1931,7 @@ async def scan_once(client, state: State, dry_run: bool) -> None:
                 if not item.get("poster_url"):
                     log(f"   SKIP {gid}: ပိုစတာမရှိ — Bot ဆီ မပို့ဘူး")
                     if not dry_run:
-                        state.set_last_id(key, gid)
+                        advance(gid)
                     continue
 
             final_key = match_key(item["title"])
@@ -1725,7 +1947,7 @@ async def scan_once(client, state: State, dry_run: bool) -> None:
                 ):
                     log(f"   SKIP {gid}: ချန်နယ်/DM မှာ တင်ပြီးသား (title match)")
                     if not dry_run:
-                        state.set_last_id(key, gid)
+                        advance(gid)
                         state.mark(keys)
                     continue
                 item["title_key"] = final_key
@@ -1737,7 +1959,7 @@ async def scan_once(client, state: State, dry_run: bool) -> None:
 
             if await channel_has(client, target_entity, title_keys, item["sigs"]):
                 log(f"   SKIP {gid}: ချန်နယ်မှာ ခုလေးတင် တင်ထားတာ တွေ့တယ်")
-                state.set_last_id(key, gid)
+                advance(gid)
                 state.mark(keys)
                 state.save()
                 continue
@@ -1745,13 +1967,34 @@ async def scan_once(client, state: State, dry_run: bool) -> None:
             ok, published, reply = await publish_item(client, bot, item)
             if ok:
                 await record_saved(client, item, published, datetime.now(MMT))
-                state.set_last_id(key, gid)
+                advance(gid)
                 state.mark(keys)
                 state.save()
                 saved_titles.add(item["title_key"])
                 log(f"   SENT {gid} | link=" + (published or reply[:80]))
+                if backfill:
+                    backfill_budget[0] -= 1
+                    if backfill_budget[0] <= 0:
+                        log("   backfill quota ပြည့်ပြီ — နောက်တစ်ခေါက်ကျမယ်")
+                        break
             else:
+                stalled = True
                 log(f"   NOT SENT {gid} — last_id ကို မရွှေ့ဘူး၊ နောက်တစ်ခေါက် ပြန်လုပ်မယ်")
+
+        if backfill and not dry_run and backfill_budget[0] > 0 and not stalled:
+            # Every group this batch was consumed. A short read means we
+            # reached the oldest end of the channel, so backfill is done.
+            if stats.get("raw", 0) < stats.get("limit", 1):
+                try:
+                    latest = await client.get_messages(source, limit=1)
+                    newest = max((int(getattr(m, "id", 0)) for m in latest), default=0)
+                    if newest > state.backfill_id(key):
+                        state.set_backfill_id(key, newest)
+                except Exception:
+                    pass
+                state.mark_backfill_done(key)
+                state.set_last_id(key, state.backfill_id(key))
+                log(f"   BACKFILL_DONE {title}: အားလုံး ကုန်ပါပြီ")
 
         if not dry_run:
             state.save()
