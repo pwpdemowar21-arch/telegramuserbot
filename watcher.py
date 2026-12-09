@@ -38,6 +38,7 @@ from bs4 import BeautifulSoup
 from telethon import TelegramClient
 from telethon.errors import FloodWaitError, RPCError
 from telethon.sessions import StringSession
+from telethon.tl.functions.messages import ImportChatInviteRequest
 from telethon.tl.types import MessageService
 
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -299,6 +300,43 @@ def find_invite_link(caption: str):
     if not match:
         return None
     return "https://t.me/+" + match.group(1)
+
+
+_JOINED_INVITES = set()
+
+
+async def open_peer(client, raw, allow_join=True):
+    """Resolve a username/id/invite link to an entity that can be read.
+
+    A private invite link needs the account to be a member. When the account
+    is not in yet, join it once so the posts inside can be used.
+    """
+    error = None
+    try:
+        entity = await client.get_entity(raw)
+        if getattr(entity, "id", None) is not None:
+            return entity
+        error = ValueError("invite not joined")
+    except Exception as exc:
+        error = exc
+    if not allow_join:
+        raise error
+    match = re.search(r"t\.me/(?:\+|joinchat/)([A-Za-z0-9_-]+)", str(raw))
+    if not match:
+        raise error
+    invite_hash = match.group(1)
+    if invite_hash not in _JOINED_INVITES:
+        try:
+            await client(ImportChatInviteRequest(invite_hash))
+            log("invite ချန်နယ်ထဲ ဝင်လိုက်တယ်")
+        except Exception as exc:
+            if "already" not in type(exc).__name__.lower():
+                raise
+        _JOINED_INVITES.add(invite_hash)
+    entity = await client.get_entity(raw)
+    if getattr(entity, "id", None) is None:
+        raise error or ValueError("invite read failed")
+    return entity
 
 
 def telegram_link(entity, msg_id: int) -> str:
@@ -948,7 +986,8 @@ async def build_item(client, label: str, source_entity, group):
 
     if not resolved and invite and (marker or not direct_videos):
         try:
-            post_entity = await asyncio.wait_for(client.get_entity(invite), 8)
+            post_entity = await asyncio.wait_for(
+                open_peer(client, invite), 25)
             found = await asyncio.wait_for(
                 find_movie_group_in_channel(
                     client, post_entity, INVITE_SCAN_LIMIT, display
@@ -1763,12 +1802,10 @@ async def scan_once(client, state: State, dry_run: bool) -> None:
     target_index = await load_index(client, TARGET_CHANNEL, TARGET_SCAN_LIMIT)
     dm_index = await load_confirmed_dm_index(client, bot, DM_SCAN_LIMIT)
 
-    backfill_budget = [BACKFILL_PER_RUN]
-
     for raw in SOURCES:
         label = raw
         try:
-            source = await client.get_entity(raw)
+            source = await open_peer(client, raw)
         except Exception as exc:
             log(f"{label}: source ဖွင့်လို့မရပါ — " + safe_err(exc))
             continue
@@ -1778,9 +1815,7 @@ async def scan_once(client, state: State, dry_run: bool) -> None:
         backfill = is_backfill_source(label, source) and not state.backfill_done(key)
 
         if backfill:
-            if backfill_budget[0] <= 0:
-                log(f"== {title}: backfill quota ပြည့်ပြီ — နောက်တစ်ခေါက်ကျမယ်")
-                continue
+            backfill_budget = [BACKFILL_PER_RUN]
             last_id = state.backfill_id(key)
             log(f"== {title}: BACKFILL oldest-first id > {last_id} "
                 f"(quota {backfill_budget[0]})")

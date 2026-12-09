@@ -846,7 +846,7 @@ def _watch_credentials():
     return api_id, (api_hash or "").strip(), session.strip()
 
 
-async def run_watch_scan(dry_run: bool = False):
+async def run_watch_scan(dry_run: bool = False, timeout: float = 1800):
     """Run one movie-watcher scan without stopping the existing bot."""
     api_id, api_hash, session = _watch_credentials()
     if not (api_id and api_hash and session):
@@ -875,13 +875,16 @@ async def run_watch_scan(dry_run: bool = False):
             await client.connect()
             state = watcher.State(watcher.STATE_FILE)
             await asyncio.wait_for(
-                watcher.scan_once(client, state, dry_run=dry_run), timeout=600
+                watcher.scan_once(client, state, dry_run=dry_run), timeout=timeout
             )
             state.save()
             return True, "စစ်ဆေးမှု ပြီးပါပြီ။"
         except asyncio.TimeoutError:
             watcher.log("watch command timeout")
-            return False, "scan timeout (၁၀ မိနစ်) — နောက်တစ်ခေါက် ထပ်စမ်းပါ။"
+            return False, (
+                "scan timeout (%d မိနစ်) — ကျန်တာ နောက်တစ်ခေါက် ဆက်လုပ်မယ်။"
+                % int(timeout // 60)
+            )
         except Exception as exc:
             watcher.log("watch command error: " + type(exc).__name__)
             return False, "scan error: " + type(exc).__name__
@@ -1356,12 +1359,12 @@ async def dm_router(_, message: Message):
             return
         if cmd == "watch":
             await message.reply_text("🔄 စစ်ဆေးနေပါပြီ...")
-            ok, msg = await run_watch_scan(dry_run=False)
+            ok, msg = await run_watch_scan(dry_run=False, timeout=3600)
             await message.reply_text(("✅ " if ok else "⚠️ ") + msg)
             return
         if cmd == "watchdry":
             await message.reply_text("🔄 စစ်ဆေးနေပါပြီ...")
-            ok, msg = await run_watch_scan(dry_run=True)
+            ok, msg = await run_watch_scan(dry_run=True, timeout=1800)
             await message.reply_text(("✅ " if ok else "⚠️ ") + msg)
             return
         return
@@ -1851,7 +1854,7 @@ async def watch_worker():
             await asyncio.sleep(max(1.0, seconds))
             if _watch_lock.locked():
                 continue
-            ok, msg = await run_watch_scan(dry_run=False)
+            ok, msg = await run_watch_scan(dry_run=False, timeout=5400)
             if not ok:
                 logger.warning("watcher: " + msg)
         except asyncio.CancelledError:
@@ -1866,7 +1869,7 @@ async def watch_startup_scan():
     await asyncio.sleep(20)
     if _watch_lock.locked():
         return
-    ok, msg = await run_watch_scan(dry_run=False)
+    ok, msg = await run_watch_scan(dry_run=False, timeout=5400)
     if ok:
         logger.info("startup watcher: " + msg)
     else:
