@@ -419,15 +419,19 @@ _batch_worker_ref = [None]
 # Forwarded batch posts are held here briefly so albums can be regrouped
 # and everything is posted in the same order as the source channel.
 BATCH_BUFFER = []
+# Sticky /stop flag: set when the user stops, cleared on the next link.
+# Queue items already tagged as batch must not post after this turns on.
+BATCH_STOP = [False]
 
 
 def _batch_worker():
     while True:
-        messages = BATCH_QUEUE.get()
+        item = BATCH_QUEUE.get()
         try:
-            if messages is None:
+            if item is None:
                 return
-            process_messages(messages)
+            batch, messages = item
+            process_messages(messages, batch=batch)
         except Exception as exc:
             log("BATCH_WORKER_ERR", type(exc).__name__, str(exc)[:160])
         finally:
@@ -450,7 +454,7 @@ def dispatch(messages):
     if PENDING_LINK.get("chat"):
         _ensure_batch_worker()
         BATCH_QUEUE.put(
-            sorted(messages, key=lambda m: m.get("message_id", 0)))
+            (True, sorted(messages, key=lambda m: m.get("message_id", 0))))
     else:
         process_messages(messages)
 
@@ -540,6 +544,7 @@ def handle_link(msg, url):
         send(chat_id, "⏳ အရင်ပို့တဲ့ လင့် မပြီးသေးပါ။ ခဏစောင့်ပြီး ထပ်ပို့ပါ။")
         return
     clear_pending_link()
+    BATCH_STOP[0] = False
     count = BATCH_COUNT
     PENDING_LINK.update(chat=chat_id, ts=time.time(), url=url,
                         started=time.time())
@@ -778,6 +783,7 @@ def handle_command(msg, text):
             send(chat_id, "အခု batch = %d။ ပြောင်းချင်ရင် /batch 50 လို့ ပို့ပါ "
                           "(၁–၂၀၀)။" % BATCH_COUNT)
     elif cmd == "/stop":
+        BATCH_STOP[0] = True
         if PENDING_LINK.get("chat"):
             PENDING_LINK["abort"] = True
             PENDING_LINK["ts"] = time.time()
@@ -796,15 +802,20 @@ def handle_command(msg, text):
         send(chat_id, "မသိတဲ့ command။ /start ပို့ကြည့်ပါ။")
 
 
-def process_messages(messages, preview_only=False):
+def process_messages(messages, preview_only=False, batch=False):
     messages = sorted(messages, key=lambda m: m.get("message_id", 0))
     first = messages[0]
     chat_id = first["chat"]["id"]
     pending_chat = PENDING_LINK.get("chat")
-    from_link = bool(pending_chat)
+    from_link = batch or bool(pending_chat)
     reply_chat = pending_chat or chat_id
 
-    # /stop was pressed: drop the rest of the batch silently.
+    # /stop was pressed: drop the rest of the batch silently. The sticky
+    # flag also covers queue items that are processed after the link
+    # state was already cleared.
+    if batch and BATCH_STOP[0]:
+        _batch_step(reply_chat, len(messages), stop_word=True)
+        return
     if from_link and PENDING_LINK.get("abort"):
         _batch_step(reply_chat, len(messages), stop_word=True)
         return
