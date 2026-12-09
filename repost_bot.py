@@ -932,7 +932,7 @@ def run():
 
                 dispatch([msg])
 
-            if PENDING_LINK.get("abort") and BATCH_BUFFER:
+            if BATCH_BUFFER and (PENDING_LINK.get("abort") or BATCH_STOP[0]):
                 # /stop: count the buffered posts without posting them.
                 dropped = len(BATCH_BUFFER)
                 del BATCH_BUFFER[:]
