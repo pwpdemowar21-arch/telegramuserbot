@@ -416,6 +416,10 @@ BATCH_QUEUE = queue.Queue()
 _batch_worker_lock = threading.Lock()
 _batch_worker_ref = [None]
 
+# Forwarded batch posts are held here briefly so albums can be regrouped
+# and everything is posted in the same order as the source channel.
+BATCH_BUFFER = []
+
 
 def _batch_worker():
     while True:
@@ -451,6 +455,37 @@ def dispatch(messages):
         process_messages(messages)
 
 
+def take_ordered_batch(now=None, force=False):
+    """Pop settled posts from BATCH_BUFFER in source order.
+
+    Telegram gives every forwarded copy a higher message_id than the one
+    before it, so sorting by message_id restores the source channel order.
+    A group is only released once a later post arrived (so an album is
+    complete) or after a short quiet period.
+    """
+    now = time.time() if now is None else now
+    BATCH_BUFFER.sort(key=lambda e: e["msg"].get("message_id", 0))
+    groups = []
+    i = 0
+    while i < len(BATCH_BUFFER):
+        gid = BATCH_BUFFER[i]["msg"].get("media_group_id")
+        j = i + 1
+        while (j < len(BATCH_BUFFER)
+               and BATCH_BUFFER[j]["msg"].get("media_group_id") == gid):
+            j += 1
+        run = BATCH_BUFFER[i:j]
+        later = j < len(BATCH_BUFFER)
+        quiet = now - run[-1]["ts"]
+        limit = 3.0 if gid else 1.5
+        if force or later or quiet >= limit:
+            groups.append([entry["msg"] for entry in run])
+            i = j
+        else:
+            break
+    del BATCH_BUFFER[:i]
+    return groups
+
+
 def configure_link_fetcher(fetcher):
     """main.py passes a sync callable(url, count) -> (ok, "bridge|username|count")."""
     global LINK_FETCHER
@@ -475,6 +510,23 @@ def _batch_finished():
         expected = int(PENDING_LINK.get("expected") or 0)
         seen = int(PENDING_LINK.get("seen") or 0)
     return bool(expected) and seen >= expected
+
+
+def _batch_step(reply_chat, count, stop_word=False):
+    """Count processed source posts and close the batch when done."""
+    _batch_seen(count)
+    seen = int(PENDING_LINK.get("seen") or 0)
+    expected = int(PENDING_LINK.get("expected") or 0)
+    if expected and seen and seen % 20 == 0 and seen < expected:
+        send(reply_chat, "📤 %d/%d တင်ပြီး..." % (seen, expected))
+    if _batch_finished():
+        if stop_word:
+            send(reply_chat, "🛑 ရပ်ပြီးပါပြီ (%d/%d)။" % (seen, expected))
+        else:
+            send(reply_chat, "🎉 လင့်ထဲက post %d ခု အားလုံး တင်ပြီးပါပြီ။"
+                 % expected)
+        log("BATCH_DONE", "seen=" + str(seen), "expected=" + str(expected))
+        clear_pending_link()
 
 
 def handle_link(msg, url):
@@ -754,18 +806,20 @@ def process_messages(messages, preview_only=False):
 
     # /stop was pressed: drop the rest of the batch silently.
     if from_link and PENDING_LINK.get("abort"):
-        _batch_seen(len(messages))
-        if _batch_finished():
-            seen = int(PENDING_LINK.get("seen") or 0)
-            expected = int(PENDING_LINK.get("expected") or 0)
-            send(reply_chat, "🛑 ရပ်ပြီးပါပြီ (%d/%d)။" % (seen, expected))
-            clear_pending_link()
+        _batch_step(reply_chat, len(messages), stop_word=True)
         return
 
     source = source_caption(first, messages)
     log("PROCESS", "msgs=" + str(len(messages)), "src_chars=" + str(len(source)),
         "user=" + str((first.get("from") or {}).get("id")),
         "via=" + ("link" if from_link else "forward"))
+
+    # Nothing to repost (service message, poll, sticker, empty caption):
+    # skip it but keep the batch counter moving.
+    if from_link and not media_items(first) and not source.strip():
+        log("BATCH_SKIP", "msg_id=" + str(first.get("message_id")))
+        _batch_step(reply_chat, len(messages))
+        return
     try:
         if not preview_only and not from_link:
             send(reply_chat, "⏳ လက်ခံရပြီ — မြန်မာလို ပြန်ရေးနေတယ်...")
@@ -795,17 +849,7 @@ def process_messages(messages, preview_only=False):
             send(reply_chat, "❌ Channel မှာ တင်မရပါ။ Bot admin right / media ပြန်စစ်ပါ။")
     finally:
         if from_link and not preview_only:
-            _batch_seen(len(messages))
-            seen = int(PENDING_LINK.get("seen") or 0)
-            expected = int(PENDING_LINK.get("expected") or 0)
-            if expected and seen and seen % 20 == 0 and seen < expected:
-                send(reply_chat, "📤 %d/%d တင်ပြီး..." % (seen, expected))
-            if _batch_finished():
-                send(reply_chat, "🎉 လင့်ထဲက post %d ခု အားလုံး တင်ပြီးပါပြီ။"
-                     % expected)
-                log("BATCH_DONE", "seen=" + str(seen),
-                    "expected=" + str(expected))
-                clear_pending_link()
+            _batch_step(reply_chat, len(messages))
 
 
 def is_allowed(msg):
@@ -831,7 +875,7 @@ def run():
         try:
             updates = api("getUpdates", {
                 "offset": offset,
-                "timeout": 2 if pending else 25,
+                "timeout": 2 if (pending or BATCH_BUFFER) else 25,
                 "allowed_updates": ["message"],
             }, timeout=60)
             rows = updates.get("result") or []
@@ -861,6 +905,12 @@ def run():
                          "post ကို forward ပေးပါ။\n/start ကြည့်ပါ။")
                     continue
 
+                # While a link batch is running, buffer everything and
+                # release it in source order (see take_ordered_batch).
+                if PENDING_LINK.get("chat"):
+                    BATCH_BUFFER.append({"msg": msg, "ts": time.time()})
+                    continue
+
                 group_id = msg.get("media_group_id")
                 if group_id:
                     entry = pending.setdefault(
@@ -870,6 +920,21 @@ def run():
                     continue
 
                 dispatch([msg])
+
+            if PENDING_LINK.get("abort") and BATCH_BUFFER:
+                # /stop: count the buffered posts without posting them.
+                dropped = len(BATCH_BUFFER)
+                del BATCH_BUFFER[:]
+                _batch_step(PENDING_LINK.get("chat"), dropped,
+                            stop_word=True)
+
+            if BATCH_BUFFER:
+                force = not PENDING_LINK.get("chat")
+                for group in take_ordered_batch(force=force):
+                    if force:
+                        process_messages(group)
+                    else:
+                        dispatch(group)
 
             # Flush album buffers after a short quiet period.
             wait = 3.0 if PENDING_LINK.get("chat") else 1.5
