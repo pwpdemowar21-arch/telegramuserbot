@@ -1990,6 +1990,11 @@ async def scan_once(client, state: State, dry_run: bool) -> None:
             log(f"   FOUND {gid}: {item['title_key'][:60]} | videos={len(item['video_ids'])}")
             if dry_run:
                 log("   DRY-RUN — ဘာမှ မပို့ပါ")
+                if backfill:
+                    backfill_budget[0] -= 1
+                    if backfill_budget[0] <= 0:
+                        log("   dry-run quota ပြည့်ပြီ — ရပ်မယ်")
+                        break
                 continue
 
             if await channel_has(client, target_entity, title_keys, item["sigs"]):
