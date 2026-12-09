@@ -715,13 +715,23 @@ def send_album(messages, caption):
         entry = dict(media[0])
         entry.pop("caption", None)
         return send_media_item(entry, caption)
-    result = api("sendMediaGroup", {
-        "chat_id": TARGET, "media": media,
-    })
-    if result.get("ok"):
+    # Telegram accepts at most 10 items per album. Split longer groups so a
+    # big forwarded album cannot fail the whole post.
+    first_id = None
+    for start in range(0, len(media), 10):
+        chunk = media[start:start + 10]
+        if start and "caption" in chunk[0]:
+            chunk[0] = dict(chunk[0])
+            chunk[0].pop("caption", None)
+        result = api("sendMediaGroup", {
+            "chat_id": TARGET, "media": chunk,
+        })
+        if not result.get("ok"):
+            return first_id
         rows = result.get("result") or []
-        return rows[0].get("message_id") if rows else None
-    return None
+        if first_id is None and rows:
+            first_id = rows[0].get("message_id")
+    return first_id
 
 
 def post_movie(messages, caption):
