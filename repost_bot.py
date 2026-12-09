@@ -744,15 +744,6 @@ def handle_command(msg, text):
         send(chat_id, "မသိတဲ့ command။ /start ပို့ကြည့်ပါ။")
 
 
-def cleanup_forward(messages):
-    """Remove the bridge-forwarded copies from the bot DM after posting."""
-    for m in messages:
-        api("deleteMessage", {
-            "chat_id": m["chat"]["id"],
-            "message_id": m["message_id"],
-        }, timeout=20)
-
-
 def process_messages(messages, preview_only=False):
     messages = sorted(messages, key=lambda m: m.get("message_id", 0))
     first = messages[0]
@@ -763,7 +754,6 @@ def process_messages(messages, preview_only=False):
 
     # /stop was pressed: drop the rest of the batch silently.
     if from_link and PENDING_LINK.get("abort"):
-        cleanup_forward(messages)
         _batch_seen(len(messages))
         if _batch_finished():
             seen = int(PENDING_LINK.get("seen") or 0)
@@ -805,7 +795,6 @@ def process_messages(messages, preview_only=False):
             send(reply_chat, "❌ Channel မှာ တင်မရပါ။ Bot admin right / media ပြန်စစ်ပါ။")
     finally:
         if from_link and not preview_only:
-            cleanup_forward(messages)
             _batch_seen(len(messages))
             seen = int(PENDING_LINK.get("seen") or 0)
             expected = int(PENDING_LINK.get("expected") or 0)
