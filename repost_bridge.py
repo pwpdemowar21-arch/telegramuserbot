@@ -272,17 +272,26 @@ async def run_all_sources():
         await asyncio.sleep(5)
 
 
+async def _claim_daily(day):
+    def run():
+        res = _db().state.update_one(
+            {"_id": "main", "last_daily": {"$ne": day}},
+            {"$set": {"last_daily": day}})
+        return res.modified_count == 1
+
+    return await asyncio.to_thread(run)
+
+
 async def schedule_worker():
     log.info("repost bridge: scheduler started (daily at %s MMT)", DAILY_AT)
-    last_day = ""
     while True:
         try:
             now = datetime.now(MMT)
             today = now.strftime("%Y-%m-%d")
-            if now.strftime("%H:%M") == DAILY_AT and last_day != today:
-                last_day = today
-                log.info("daily repost triggered")
-                await run_all_sources()
+            if now.strftime("%H:%M") >= DAILY_AT:
+                if await _claim_daily(today):
+                    log.info("daily repost triggered for %s", today)
+                    await run_all_sources()
         except asyncio.CancelledError:
             raise
         except Exception:
