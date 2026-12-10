@@ -2051,6 +2051,210 @@ def _repost_link_fetcher(loop, url, count=100):
         return False, type(exc).__name__
 
 
+async def _forward_music_source(url, limit=30, after_id=0):
+    """Forward the next N posts after after_id from a source into the music bot DM."""
+    api_id, api_hash, session = _watch_credentials()
+    if not (api_id and api_hash and session):
+        return False, "watch session မရှိပါ"
+    match = re.search(
+        r"t\.me/(?:c/(?P<priv>\d+)(?:/(?P<pmsg>\d+))?|"
+        r"(?P<inv>\+[A-Za-z0-9_-]+|joinchat/[A-Za-z0-9_-]+)|"
+        r"(?P<user>[A-Za-z0-9_]+)(?:/(?P<msg>\d+))?)",
+        url or "", re.I)
+    if not match:
+        return False, "လင့်ပုံစံ မမှန်ပါ"
+    if match.group("priv"):
+        chat_ref = int("-100" + match.group("priv"))
+        start = int(match.group("pmsg") or 0)
+    elif match.group("inv"):
+        raw = match.group("inv")
+        if raw.lower().startswith("joinchat/"):
+            raw = "+" + raw.split("/", 1)[1]
+        chat_ref = "https://t.me/" + raw
+        start = 0
+    else:
+        chat_ref = match.group("user")
+        start = int(match.group("msg") or 0)
+    try:
+        after = int(after_id or 0)
+    except (TypeError, ValueError):
+        after = 0
+    if after <= 0 and start > 0:
+        after = start - 1
+    try:
+        limit = int(limit)
+    except (TypeError, ValueError):
+        limit = 30
+    limit = max(1, min(200, limit))
+
+    from telethon import TelegramClient
+    from telethon.errors import FloodWaitError
+    from telethon.sessions import StringSession
+    from telethon.tl.functions.channels import JoinChannelRequest
+    import watcher as watch_mod
+
+    client = TelegramClient(StringSession(session), api_id, api_hash)
+    acquired = False
+    try:
+        try:
+            await asyncio.wait_for(_watch_lock.acquire(), timeout=60)
+            acquired = True
+        except asyncio.TimeoutError:
+            return False, "watcher အလုပ်ရှုပ်နေတယ် — ခဏနေမှ ပြန်စမ်းပါ"
+        await client.connect()
+        if not await client.is_user_authorized():
+            return False, "watch session သက်တမ်းမရှိတော့ပါ"
+        me = await client.get_me()
+        bridge = int(getattr(me, "id", 0) or 0)
+        try:
+            entity = await watch_mod.open_peer(client, chat_ref)
+        except Exception:
+            # Public group/channel that this account has not joined yet.
+            if isinstance(chat_ref, str) and not chat_ref.startswith("https://"):
+                try:
+                    await client(JoinChannelRequest(chat_ref))
+                except Exception:
+                    pass
+            entity = await client.get_entity(chat_ref)
+
+        async def _collect_music_msgs():
+            rows = []
+            async for m in client.iter_messages(
+                    entity, min_id=after, reverse=True, limit=limit):
+                if not m or getattr(m, "empty", False):
+                    continue
+                if getattr(m, "action", None):
+                    continue
+                if not getattr(m, "media", None) and not (
+                        getattr(m, "message", "") or "").strip():
+                    continue
+                rows.append(m)
+            return rows
+
+        try:
+            msgs = await _collect_music_msgs()
+        except Exception:
+            # Public group that this account has not joined yet.
+            if isinstance(chat_ref, str) and not chat_ref.startswith("https://"):
+                try:
+                    await client(JoinChannelRequest(chat_ref))
+                except Exception:
+                    pass
+                entity = await client.get_entity(chat_ref)
+                msgs = await _collect_music_msgs()
+            else:
+                raise
+        if not msgs:
+            return True, "%d|0|" % bridge
+
+        groups = []
+        for m in msgs:
+            gid = getattr(m, "grouped_id", None)
+            if gid and groups and groups[-1]["gid"] == gid:
+                groups[-1]["ids"].append(m.id)
+            else:
+                groups.append({"gid": gid, "ids": [m.id]})
+
+        bot_ref = os.environ.get("MUSIC_BOT_USERNAME", "@wznmovbot").strip()
+        bot_entity = await client.get_entity(bot_ref)
+        sent_ids = []
+        burst = 0
+        for group in groups:
+            ok_group = False
+            try:
+                await client.forward_messages(
+                    bot_entity, group["ids"], from_peer=entity)
+                ok_group = True
+            except FloodWaitError as exc:
+                await asyncio.sleep(int(getattr(exc, "seconds", 5)) + 2)
+                try:
+                    await client.forward_messages(
+                        bot_entity, group["ids"], from_peer=entity)
+                    ok_group = True
+                except Exception:
+                    ok_group = False
+            except Exception:
+                ok_group = False
+            if ok_group:
+                sent_ids.extend(group["ids"])
+            else:
+                # Restricted/unsupported forward: re-upload each item.
+                for mid in group["ids"]:
+                    try:
+                        m = await client.get_messages(entity, ids=mid)
+                    except Exception:
+                        m = None
+                    if not m or getattr(m, "empty", False):
+                        continue
+                    try:
+                        if getattr(m, "media", None):
+                            await client.send_file(
+                                bot_entity, m.media,
+                                caption=getattr(m, "message", "") or "")
+                        elif getattr(m, "message", ""):
+                            await client.send_message(bot_entity, m.message)
+                        else:
+                            continue
+                        sent_ids.append(mid)
+                    except FloodWaitError as exc:
+                        await asyncio.sleep(
+                            int(getattr(exc, "seconds", 5)) + 2)
+                    except Exception:
+                        continue
+            burst += len(group["ids"])
+            if burst >= 10:
+                await asyncio.sleep(1.2)
+                burst = 0
+        if not sent_ids:
+            return False, "post တင်ပို့မရပါ"
+        return True, "%d|%d|%s" % (
+            bridge, len(sent_ids), ",".join(str(x) for x in sent_ids))
+    except Exception as exc:
+        logger.warning("music source forward: %s: %s",
+                       type(exc).__name__, str(exc)[:120])
+        return False, type(exc).__name__
+    finally:
+        try:
+            await client.disconnect()
+        except Exception:
+            pass
+        if acquired:
+            _watch_lock.release()
+
+
+def _music_link_fetcher(loop, url, count=30, after_id=0):
+    try:
+        fut = asyncio.run_coroutine_threadsafe(
+            _forward_music_source(url, count, after_id), loop)
+        return fut.result(timeout=7200)
+    except Exception as exc:
+        logger.warning("music link fetcher: %s", type(exc).__name__)
+        return False, type(exc).__name__
+
+
+def start_music_bot(loop=None):
+    """Start the optional music repost bot (saved channel links -> music channel)."""
+    if not os.environ.get("MUSIC_BOT_TOKEN", "").strip():
+        logger.info("music bot: MUSIC_BOT_TOKEN not set — disabled")
+        return
+    try:
+        import music_bot
+        if loop is not None:
+            music_bot.configure_link_fetcher(
+                lambda url, count=30, after=0:
+                _music_link_fetcher(loop, url, count, after))
+        threading.Thread(
+            target=music_bot.run, name="music-bot", daemon=True
+        ).start()
+        logger.info(
+            "music bot: thread started (target=%s, per_run=%s)",
+            os.environ.get("MUSIC_TARGET_CHANNEL", "@wznmusiclibary"),
+            os.environ.get("MUSIC_PER_RUN", "30"),
+        )
+    except Exception as e:
+        logger.error(f"music bot: failed to start: {type(e).__name__}: {e}")
+
+
 def start_repost_bot(loop=None):
     """Start the optional repost bot thread (link/forwarded movie posts -> new channel)."""
     if not os.environ.get("REPOST_BOT_TOKEN", "").strip():
@@ -2084,6 +2288,7 @@ if __name__ == "__main__":
     threading.Thread(target=run_keepalive, daemon=True).start()
     loop = asyncio.get_event_loop()
     start_repost_bot(loop)
+    start_music_bot(loop)
     logger.info("Starting Movie Vault Bot...")
     loop.run_until_complete(bootstrap())
 
