@@ -2179,6 +2179,7 @@ async def _forward_music_source(url, limit=30, after_id=0):
                 sent_ids.extend(group["ids"])
             else:
                 # Restricted/unsupported forward: re-upload each item.
+                before = len(sent_ids)
                 for mid in group["ids"]:
                     try:
                         m = await client.get_messages(entity, ids=mid)
@@ -2201,6 +2202,12 @@ async def _forward_music_source(url, limit=30, after_id=0):
                             int(getattr(exc, "seconds", 5)) + 2)
                     except Exception:
                         continue
+                if len(sent_ids) == before:
+                    # Nothing from this group could be forwarded. Stop here so
+                    # the cursor stays before it and the next run retries it.
+                    logger.warning("music source forward stopped at group %s",
+                                   group["ids"][:1])
+                    break
             burst += len(group["ids"])
             if burst >= 10:
                 await asyncio.sleep(1.2)
@@ -2277,6 +2284,29 @@ def start_repost_bot(loop=None):
         logger.error(f"repost bot: failed to start: {type(e).__name__}: {e}")
 
 
+def start_repost_bridge(loop=None):
+    """Start the userbot-side bridge that feeds the @wznmovbot music service."""
+    if not os.environ.get("REPOST_DB", "").strip():
+        logger.info("repost bridge: REPOST_DB not set — disabled")
+        return
+    try:
+        import repost_bridge
+
+        repost_bridge.configure(
+            lambda url, limit, after: _forward_music_source(url, limit, after))
+        if loop is not None:
+            loop.create_task(repost_bridge.worker())
+        else:
+            asyncio.create_task(repost_bridge.worker())
+        logger.info(
+            "repost bridge: worker scheduled (db=%s, health=%s)",
+            os.environ.get("REPOST_DB"),
+            "set" if os.environ.get("MUSIC_BOT_HEALTH_URL", "").strip() else "off",
+        )
+    except Exception as e:
+        logger.error(f"repost bridge: failed to start: {type(e).__name__}: {e}")
+
+
 if __name__ == "__main__":
     if sys.platform == "win32":
         asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
@@ -2289,6 +2319,7 @@ if __name__ == "__main__":
     loop = asyncio.get_event_loop()
     start_repost_bot(loop)
     start_music_bot(loop)
+    start_repost_bridge(loop)
     logger.info("Starting Movie Vault Bot...")
     loop.run_until_complete(bootstrap())
 
