@@ -945,6 +945,13 @@ def is_allowed(msg):
     user_id = (msg.get("from") or {}).get("id")
     if user_id in ALLOWED_USERS:
         return True
+    # While a source run is active, the watch userbot forwards channel posts
+    # into this DM. They arrive before the fetcher returns its bridge id, so
+    # accept channel forwards during an active run.
+    if PENDING.get("active") and (
+            msg.get("forward_origin") or msg.get("forward_from_chat")
+            or msg.get("forward_from")):
+        return True
     bridge = PENDING.get("bridge")
     return bool(bridge and user_id == bridge)
 
