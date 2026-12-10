@@ -2118,6 +2118,9 @@ async def _forward_music_source(url, limit=30, after_id=0):
             entity = await client.get_entity(chat_ref)
 
         scan = {"max": 0}
+        # Scan further than the per-run quota so photos/chatter between songs
+        # do not shrink the batch; still bound the work per run.
+        max_scan = max(limit * 10, 150)
 
         def _is_audio(m):
             if getattr(m, "audio", None) or getattr(m, "voice", None):
@@ -2129,7 +2132,7 @@ async def _forward_music_source(url, limit=30, after_id=0):
         async def _collect_music_msgs():
             rows = []
             async for m in client.iter_messages(
-                    entity, min_id=after, reverse=True, limit=limit):
+                    entity, min_id=after, reverse=True, limit=max_scan):
                 if not m or getattr(m, "empty", False):
                     continue
                 scan["max"] = max(scan["max"], int(getattr(m, "id", 0) or 0))
@@ -2139,6 +2142,8 @@ async def _forward_music_source(url, limit=30, after_id=0):
                 if not _is_audio(m):
                     continue
                 rows.append(m)
+                if len(rows) >= limit:
+                    break
             return rows
 
         try:
