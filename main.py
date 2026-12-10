@@ -2117,16 +2117,26 @@ async def _forward_music_source(url, limit=30, after_id=0):
                     pass
             entity = await client.get_entity(chat_ref)
 
+        scan = {"max": 0}
+
+        def _is_audio(m):
+            if getattr(m, "audio", None) or getattr(m, "voice", None):
+                return True
+            doc = getattr(m, "document", None)
+            mime = (getattr(doc, "mime_type", "") or "") if doc else ""
+            return mime.startswith("audio/")
+
         async def _collect_music_msgs():
             rows = []
             async for m in client.iter_messages(
                     entity, min_id=after, reverse=True, limit=limit):
                 if not m or getattr(m, "empty", False):
                     continue
+                scan["max"] = max(scan["max"], int(getattr(m, "id", 0) or 0))
                 if getattr(m, "action", None):
                     continue
-                if not getattr(m, "media", None) and not (
-                        getattr(m, "message", "") or "").strip():
+                # Only songs (audio/voice), never photos/chatter.
+                if not _is_audio(m):
                     continue
                 rows.append(m)
             return rows
@@ -2145,7 +2155,7 @@ async def _forward_music_source(url, limit=30, after_id=0):
             else:
                 raise
         if not msgs:
-            return True, "%d|0|" % bridge
+            return True, "%d|0||%d" % (bridge, scan["max"])
 
         groups = []
         for m in msgs:
@@ -2214,8 +2224,9 @@ async def _forward_music_source(url, limit=30, after_id=0):
                 burst = 0
         if not sent_ids:
             return False, "post တင်ပို့မရပါ"
-        return True, "%d|%d|%s" % (
-            bridge, len(sent_ids), ",".join(str(x) for x in sent_ids))
+        return True, "%d|%d|%s|%d" % (
+            bridge, len(sent_ids), ",".join(str(x) for x in sent_ids),
+            scan["max"])
     except Exception as exc:
         logger.warning("music source forward: %s: %s",
                        type(exc).__name__, str(exc)[:120])

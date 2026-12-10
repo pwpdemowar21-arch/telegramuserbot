@@ -88,6 +88,18 @@ async def _delete_job(job_id):
     await asyncio.to_thread(run)
 
 
+async def _advance_cursor(key, value):
+    if not key or not value:
+        return
+
+    def run():
+        _db().state.update_one(
+            {"_id": "main"},
+            {"$max": {"sources.%s.cursor" % key: int(value)}})
+
+    await asyncio.to_thread(run)
+
+
 async def _ping_once():
     if not HEALTH_URL:
         return False
@@ -159,6 +171,11 @@ async def _handle(job):
     bridge = int(parts[0]) if parts and parts[0].isdigit() else 0
     count = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
     ids = parts[2] if len(parts) > 2 else ""
+    scan_max = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
+    if count == 0 and scan_max:
+        # The window contained no songs; move past it so we don't rescan it
+        # every day.
+        await _advance_cursor(job.get("key"), scan_max)
     log.info("job %s forwarded %s post(s)", job_id, count)
     await _finish(job_id, {
         "stage": "sent", "count": count, "bridge": bridge,
