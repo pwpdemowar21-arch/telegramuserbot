@@ -8,6 +8,7 @@ import threading
 import tempfile
 import time
 import urllib.request
+from datetime import datetime, timedelta, timezone
 
 # Fix for Python 3.14: Pyrogram needs an event loop before import
 try:
@@ -46,8 +47,13 @@ DB_PEER_HASH = os.environ.get("DB_PEER_HASH", "").strip()
 DB_PEER_HASH_FILE = os.path.join(
     tempfile.gettempdir(), "db_peer_hash.txt"
 )
-BOT_VERSION = "v30"
+BOT_VERSION = "v31"
 _watch_lock = asyncio.Lock()
+MMT = timezone(timedelta(hours=6, minutes=30), name="MMT")
+POSTERFIX_CHANNEL = os.environ.get("POSTERFIX_CHANNEL", "-1003753299714").strip()
+POSTERFIX_FROM = os.environ.get("POSTERFIX_FROM", "2026-12-11").strip()
+POSTERFIX_MAX = int(os.environ.get("POSTERFIX_MAX", "400"))
+POSTERFIX_DELAY = float(os.environ.get("POSTERFIX_DELAY", "3.0"))
 
 URL_PATTERN = re.compile(r"(?:https?://|www\.|t\.me/)\S+", re.IGNORECASE)
 MYANMAR_PATTERN = re.compile(r"[\u1000-\u109F]")
@@ -892,6 +898,276 @@ async def run_watch_scan(dry_run: bool = False, timeout: float = 1800):
             await client.disconnect()
 
 
+_POSTER_TITLE_RE = re.compile(
+    r"^(?P<title>[^|\n]{1,140}?)\s*[\(\[]\s*(?P<year>(?:19|20)\d{2})\s*[\)\]]"
+)
+_POSTER_TITLE_TAIL_RE = re.compile(
+    r"^(?P<title>[^|\n]{2,140}?)\s+(?P<year>(?:19|20)\d{2})\s*(?:\||$)"
+)
+
+
+def posterfix_match(caption):
+    """Pull (title, year) from the first line of a poster caption.
+
+    Only handles captions that literally show 'Title (Year)' or 'Title [Year]'.
+    Burmese-only captions and Burmese-numeral years return ('', '') so they are
+    skipped instead of getting a wrong TMDB match.
+    """
+    first = ""
+    for line in (caption or "").splitlines():
+        line = line.strip()
+        if line:
+            first = line
+            break
+    if not first:
+        return "", ""
+    for pattern in (_POSTER_TITLE_RE, _POSTER_TITLE_TAIL_RE):
+        m = pattern.match(first)
+        if not m:
+            continue
+        title = " ".join(m.group("title").split()).strip(" -–—:|[](){}\"'")
+        year = m.group("year")
+        if len(title) < 2:
+            return "", ""
+        if not (re.search(r"[A-Za-z]", title) or re.fullmatch(r"\d{3,4}", title)):
+            return "", ""
+        return title, year
+    return "", ""
+
+
+def _posterfix_audit(doc):
+    if not store.mongo:
+        return
+    try:
+        store.db["posterfix_runs"].insert_one(doc)
+    except Exception as exc:
+        logger.warning(f"posterfix audit: {exc}")
+
+
+async def run_posterfix(rep, arg):
+    """Replace posters of existing channel posts with TMDB posters in place.
+
+    Usage: /posterfix [from YYYY-MM-DD] [to YYYY-MM-DD] [live]
+    Dry-run by default. Captions, formatting entities and inline buttons are
+    preserved. A post is only touched when TMDB has a confident match.
+    """
+    tokens = [t for t in (arg or "").split() if t]
+    live = any(t.lower() in ("live", "apply", "yes", "true", "1") for t in tokens)
+    dates = [t for t in tokens if re.fullmatch(r"\d{4}-\d{2}-\d{2}", t)]
+    allowed = set(dates) | {"live", "apply", "yes", "true", "1"}
+    bad = [t for t in tokens if t not in allowed and t.lower() not in allowed]
+    if bad or len(dates) > 2:
+        await rep.reply_text(
+            "📌 **/posterfix [from] [to] [live]**\n\n"
+            "• `/posterfix` — 2026-12-11 ကနေ ယနေ့အထိ စစ်ရန် (dry-run)\n"
+            "• `/posterfix 2026-12-11` — ရက်သတ်မှတ်ပြီး စစ်ရန်\n"
+            "• `/posterfix 2026-12-11 live` — တကယ် အစားထိုးရန်"
+        )
+        return
+    from_s = dates[0] if dates else POSTERFIX_FROM
+    to_s = dates[1] if len(dates) > 1 else ""
+    try:
+        start_dt = datetime.strptime(from_s, "%Y-%m-%d").replace(tzinfo=MMT)
+        if to_s:
+            end_dt = datetime.strptime(to_s, "%Y-%m-%d").replace(tzinfo=MMT) + timedelta(days=1)
+        else:
+            end_dt = datetime.now(timezone.utc)
+    except ValueError as exc:
+        await rep.reply_text(f"⚠️ ရက်စွဲ မမှန်ပါ: {exc}")
+        return
+    if end_dt <= start_dt:
+        await rep.reply_text("⚠️ နောက်ဆုံးရက်က စတင်ရက်ထက် စောနေပါတယ်။")
+        return
+
+    api_id, api_hash, session = _watch_credentials()
+    if not (api_id and api_hash and session):
+        await rep.reply_text(
+            "⚠️ Watcher session မရှိပါ။ Render မှာ `/watchqr` နဲ့ session အရင်ထုတ်ပါ။"
+        )
+        return
+    try:
+        from telethon import TelegramClient
+        from telethon.errors import FloodWaitError
+        from telethon.sessions import StringSession
+        import watcher
+    except Exception as exc:
+        await rep.reply_text("⚠️ Watcher module မရနိုင်ပါ: " + type(exc).__name__)
+        return
+
+    mode = "LIVE ✍️" if live else "DRY-RUN 🔎"
+    status_msg = None
+    last_update = 0.0
+
+    async def _status(text, force=False):
+        nonlocal status_msg, last_update
+        now = time.time()
+        if not force and now - last_update < 4:
+            return
+        last_update = now
+        try:
+            if status_msg is None:
+                status_msg = await rep.reply_text(text)
+            else:
+                await status_msg.edit_text(text)
+        except Exception:
+            pass
+
+    started = time.time()
+    scanned = candidates = edited = skipped = 0
+    planned = []
+    misses = []
+    errors = []
+    perm_note = ""
+    try:
+        async with _watch_lock:
+            client = TelegramClient(StringSession(session), api_id, api_hash)
+            try:
+                await client.connect()
+                if not await client.is_user_authorized():
+                    raise RuntimeError("watcher session authorized မဟုတ်တော့ပါ")
+                entity = None
+                for ref in (POSTERFIX_CHANNEL, "wznmoviescollector"):
+                    if not ref:
+                        continue
+                    try:
+                        entity = await client.get_entity(
+                            int(ref) if ref.lstrip("-").isdigit() else ref
+                        )
+                        break
+                    except Exception:
+                        continue
+                if entity is None:
+                    raise RuntimeError("target channel ကို မရနိုင်ပါ")
+                try:
+                    perms = await client.get_permissions(entity, "me")
+                    if not (getattr(perms, "is_admin", False) or getattr(perms, "is_creator", False)):
+                        perm_note = "⚠️ ဒီအကောင့်က channel admin မဟုတ်ပါ — edit လုပ်လို့မရနိုင်ပါ"
+                except Exception:
+                    pass
+
+                await _status(
+                    f"🔎 posterfix စစ်နေပါပြီ ({mode})\n"
+                    f"📅 {start_dt.strftime('%Y-%m-%d')} → {end_dt.strftime('%Y-%m-%d')}",
+                    force=True,
+                )
+
+                async for msg in client.iter_messages(entity, offset_date=end_dt):
+                    if msg.date < start_dt:
+                        break
+                    scanned += 1
+                    if scanned > POSTERFIX_MAX:
+                        break
+                    if scanned % 10 == 0 or (live and edited and edited % 5 == 0):
+                        await _status(
+                            f"🔎 {mode} — စစ်ပြီး {scanned}\n"
+                            f"✍️ edit {edited} | 🎯 TMDB {len(planned)} | ❔ skip {skipped}"
+                        )
+                    if msg.photo is None or msg.grouped_id:
+                        continue
+                    caption = msg.message or ""
+                    title, year = posterfix_match(caption)
+                    if not (title and year):
+                        skipped += 1
+                        continue
+                    candidates += 1
+                    data = await watcher.tmdb_movie(f"{title} ({year})")
+                    if not data or not data.get("image"):
+                        misses.append(f"{msg.id} {title} ({year})")
+                        continue
+                    planned.append(f"{msg.id} {title} ({year}) → {data.get('title')}")
+                    if not live:
+                        continue
+                    try:
+                        raw = await asyncio.to_thread(watcher.download_image, data["image"])
+                        upload = watcher.photo_upload(raw)
+                        try:
+                            await client.edit_message(
+                                entity,
+                                msg.id,
+                                file=upload,
+                                text=caption,
+                                formatting_entities=msg.entities or [],
+                                buttons=msg.reply_markup,
+                                parse_mode=None,
+                            )
+                        except FloodWaitError as exc:
+                            wait = int(getattr(exc, "seconds", 30) or 30) + 3
+                            await _status(f"⏳ FloodWait {wait}s — ခဏစောင့်ပါ", force=True)
+                            await asyncio.sleep(wait)
+                            upload = watcher.photo_upload(raw)
+                            await client.edit_message(
+                                entity,
+                                msg.id,
+                                file=upload,
+                                text=caption,
+                                formatting_entities=msg.entities or [],
+                                buttons=msg.reply_markup,
+                                parse_mode=None,
+                            )
+                        edited += 1
+                    except Exception as exc:
+                        errors.append(f"{msg.id}: {type(exc).__name__}")
+                        logger.warning(f"posterfix edit {msg.id}: {type(exc).__name__}: {exc}")
+                    await asyncio.sleep(POSTERFIX_DELAY)
+            finally:
+                try:
+                    await client.disconnect()
+                except Exception:
+                    pass
+    except Exception as exc:
+        errors.append(f"run: {type(exc).__name__}: {exc}")
+        logger.exception("posterfix run failed")
+
+    finished = time.time()
+    _posterfix_audit(
+        {
+            "ts": finished,
+            "live": live,
+            "from": start_dt.isoformat(),
+            "to": end_dt.isoformat(),
+            "scanned": scanned,
+            "candidates": candidates,
+            "planned": planned[:200],
+            "edited": edited,
+            "misses": misses[:200],
+            "skipped": skipped,
+            "errors": errors[:50],
+            "seconds": round(finished - started, 1),
+        }
+    )
+
+    lines = [
+        f"📸 **posterfix — {mode}**",
+        f"📅 {start_dt.strftime('%Y-%m-%d')} → {end_dt.strftime('%Y-%m-%d')} (MMT)",
+        "",
+        f"👀 စစ်ခဲ့: **{scanned}** | ခေါင်းစဉ်ရ: **{candidates}**",
+        f"🎯 TMDB တွေ့: **{len(planned)}**",
+        f"✍️ edit လုပ်: **{edited}**" if live else "",
+        f"❔ ခေါင်းစဉ် မကိုက်/ကျော်: **{skipped}**",
+        f"🚫 TMDB မတွေ့: **{len(misses)}**",
+    ]
+    if perm_note:
+        lines.append(perm_note)
+    if planned:
+        lines += ["", "✅ အစားထိုးမည့်/ထားပြီးသား:"] + ["• " + x for x in planned[:30]]
+        if len(planned) > 30:
+            lines.append(f"… နောက်ထပ် {len(planned) - 30} ခု")
+    if misses:
+        lines += ["", "🚫 TMDB မတွေ့ (ပုံဟောင်းအတိုင်း):"] + ["• " + x for x in misses[:10]]
+        if len(misses) > 10:
+            lines.append(f"… နောက်ထပ် {len(misses) - 10} ခု")
+    if errors:
+        lines += ["", f"⚠️ အမှား **{len(errors)}** ခု:"] + ["• " + x for x in errors[:5]]
+    if not live:
+        lines += ["", "🔎 dry-run ပါ။ တကယ်လုပ်ရန် `/posterfix %s live` ရိုက်ပါ။" % from_s]
+    text = "\n".join(x for x in lines if x != "")
+    if len(text) > 3900:
+        text = text[:3900] + "\n…"
+    await _status(text, force=True)
+    if status_msg is None:
+        await rep.reply_text(text)
+
+
 async def _login_cleanup(uid):
     state = pending_logins.pop(uid, None)
     if not state:
@@ -1066,7 +1342,8 @@ HELP_TEXT = (
     "🎬 /watch - ဇာတ်ကားစောင့်ကြည့်စစ်ဆေးမှု ချက်ချင်းလုပ်ရန်\n"
     "🧪 /watchdry - ဘာမှ မပို့ဘဲ ဆုံးဖြတ်ချက်ကိုသာ ကြည့်ရန်\n"
     "🔐 /watchqr - QR scan ဖြင့် Watcher session အသစ်ထုတ်ရန်\n"
-    "📲 /watchlogin <phone> - SMS code ဖြင့် session ထုတ်ရန်"
+    "📲 /watchlogin <phone> - SMS code ဖြင့် session ထုတ်ရန်\n"
+    "📸 /posterfix [from] [to] [live] - TMDB poster ဖြင့် post ပုံဟောင်းများ အစားထိုးရန်"
 )
 
 
@@ -1366,6 +1643,9 @@ async def dm_router(_, message: Message):
             await message.reply_text("🔄 စစ်ဆေးနေပါပြီ...")
             ok, msg = await run_watch_scan(dry_run=True, timeout=1800)
             await message.reply_text(("✅ " if ok else "⚠️ ") + msg)
+            return
+        if cmd == "posterfix":
+            await run_posterfix(message, arg)
             return
         return
 

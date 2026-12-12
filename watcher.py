@@ -9,10 +9,11 @@ Publish flow (copied from movie-reposter, which is proven working):
     /cancel -> /newpost -> poster photo -> caption/synopsis -> a
             -> video file(s) -> a -> wait for bot confirmation
 
-Only forwardable posts are used. A clear photo from the post is the poster,
-except for @mwmainchannel007 and @bcm12345678: their poster and synopsis come
-from the HomieTV movie catalog, then TMDB, never from the source channel.
-The video still comes from the source post.
+Only forwardable posts are used. Posters are looked up on TMDB by title and
+year first, then the HomieTV movie catalog, and the source post's own photo is
+only kept as the last resort. @mwmainchannel007 and @bcm12345678 take their
+synopsis from the HomieTV catalog. The video always comes from the source post,
+and ad/trailer/sample clips are never forwarded in place of the movie.
 Video thumbnails are never used as posters. Series are skipped. Before
 posting, a movie is checked read-only against the target channel, the bot DM
 and Saved Messages. Posted movies are recorded in Saved Messages.
@@ -39,7 +40,7 @@ from telethon import TelegramClient
 from telethon.errors import FloodWaitError, RPCError
 from telethon.sessions import StringSession
 from telethon.tl.functions.messages import ImportChatInviteRequest
-from telethon.tl.types import MessageService
+from telethon.tl.types import DocumentAttributeVideo, MessageService
 
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -78,6 +79,11 @@ INVITE_SCAN_LIMIT = int(os.environ.get("INVITE_SCAN_LIMIT", "200"))
 DELAY = float(os.environ.get("DELAY", "2.0"))
 CONFIRM_TIMEOUT = float(os.environ.get("CONFIRM_TIMEOUT", "420"))
 MAX_SEEN_KEYS = int(os.environ.get("MAX_SEEN_KEYS", "3000"))
+# Anything shorter than this is an ad/trailer/sample, not the movie. Duration
+# is only enforced when Telegram reports it, so unknown durations still pass.
+MIN_MOVIE_SECONDS = int(os.environ.get("MIN_MOVIE_SECONDS", "600"))
+# Title-similarity floor when resolving a movie from an invite/link channel.
+INVITE_MATCH_MIN = float(os.environ.get("INVITE_MATCH_MIN", "0.68"))
 TMDB_API_KEY = os.environ.get("TMDB_API_KEY", "").strip()
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
 GROQ_MODEL = os.environ.get("WATCH_GROQ_MODEL", "openai/gpt-oss-120b")
@@ -481,6 +487,42 @@ def movie_file_title(messages) -> str:
     return ""
 
 
+def text_year(text: str) -> str:
+    found = re.search(r"\b((?:19|20)\d{2})\b", text or "")
+    return found.group(1) if found else ""
+
+
+def video_duration(msg) -> int:
+    """Duration in seconds from the video attribute, or 0 when unknown."""
+    doc = getattr(msg, "document", None)
+    if doc is None:
+        doc = getattr(getattr(msg, "media", None), "document", None)
+    for attr in getattr(doc, "attributes", []) or []:
+        if isinstance(attr, DocumentAttributeVideo):
+            return int(getattr(attr, "duration", 0) or 0)
+    return 0
+
+
+NON_MOVIE_MARKERS = ("trailer", "teaser", "promo", "sample", "ကြော်ငြာ")
+
+
+def is_likely_movie(msg) -> bool:
+    """Reject clips that are clearly not the movie (ads, trailers, promos).
+
+    Nothing is posted when this returns False, so a source channel's ad video
+    can no longer be forwarded in place of the real movie.
+    """
+    if not is_video_msg(msg) or not is_forwardable(msg):
+        return False
+    text = ((getattr(msg, "message", "") or "") + " " + video_file_name(msg)).lower()
+    if is_ad_text(text) or any(marker in text for marker in NON_MOVIE_MARKERS):
+        return False
+    duration = video_duration(msg)
+    if duration and duration < MIN_MOVIE_SECONDS:
+        return False
+    return True
+
+
 def clean_synopsis(text: str, title: str = "") -> str:
     """Keep Burmese synopsis lines; drop links, title echo and separator junk."""
     lines = []
@@ -745,10 +787,46 @@ def resolution_rank(msg) -> int:
 def movie_year(messages) -> str:
     for msg in messages or []:
         if is_video_msg(msg):
-            found = re.search(r"\b((?:19|20)\d{2})\b", video_file_name(msg))
+            found = text_year(video_file_name(msg))
             if found:
-                return found.group(1)
+                return found
     return ""
+
+
+def group_is_ad(group) -> bool:
+    text = " ".join(
+        (getattr(m, "message", "") or "") + " " + video_file_name(m)
+        for m in group or []
+    )
+    return is_ad_text(text)
+
+
+def group_match_score(title: str, group, want_year: str = "") -> float:
+    """Score how well a channel group matches the wanted movie title/year.
+
+    Uses both the caption title and the video file name, so an ad whose caption
+    is unrelated to the movie cannot win on a lucky fuzzy match. A known year
+    that differs is heavily penalised.
+    """
+    want = compact_key(title)
+    if not want:
+        return 0.0
+    scores = []
+    caption_key = compact_key(group_title(group))
+    if caption_key:
+        scores.append(difflib.SequenceMatcher(None, want, caption_key).ratio())
+    file_key = compact_key(movie_file_title(group))
+    if file_key:
+        scores.append(difflib.SequenceMatcher(None, want, file_key).ratio())
+    if not scores:
+        return 0.0
+    score = max(scores)
+    got_year = movie_year(group)
+    if want_year and got_year:
+        if got_year != want_year:
+            return 0.0
+        score += 0.15
+    return score
 
 
 def movie_identity(group):
@@ -790,40 +868,36 @@ def merge_resolution_groups(groups):
     return merged
 
 
-async def find_movie_group_in_channel(client, entity, limit: int = 30, title: str = ""):
+async def find_movie_group_in_channel(
+    client, entity, limit: int = 30, title: str = "", want_year: str = ""
+):
     groups = combine_photo_video_groups(
         await collect_groups(client, entity, 0, limit)
     )
+    title = (title or "").strip()
+    if not title:
+        # Without a title there is no safe way to tell the movie from an ad.
+        return None
     candidates = []
     want = compact_key(title) if title else ""
     stats = {"groups": len(groups), "video": 0, "blocked": 0}
     rejects = []
     for group in groups:
         # Invite-linked movie channels often post video-only messages, so a
-        # photo must not be required here: the source post provides the poster.
-        if not movie_messages(group):
+        # photo must not be required here. Ads/trailers are never eligible.
+        if not any(is_likely_movie(m) for m in group):
+            continue
+        if group_is_ad(group):
             continue
         stats["video"] += 1
         if not all(is_forwardable(m) for m in group):
             stats["blocked"] += 1
             continue
-        score = 0.0
-        if want:
-            cap_title = group_title(group)
-            file_title = movie_file_title(group)
-            # Invite-linked channels often have no caption at all; fall back
-            # to the document file name so the movie can still be matched.
-            got = compact_key(cap_title) or compact_key(file_title)
-            if got:
-                score = difflib.SequenceMatcher(None, want, got).ratio()
-                if score < 0.62:
-                    if len(rejects) < 6:
-                        rejects.append((score, cap_title, file_title))
-                    continue
-            else:
-                # No caption and no usable file name: keep it as a weak
-                # candidate instead of dropping the post outright.
-                score = 0.0
+        score = group_match_score(title, group, want_year)
+        if score < INVITE_MATCH_MIN:
+            if len(rejects) < 6:
+                rejects.append((score, group_title(group), movie_file_title(group)))
+            continue
         candidates.append((score, group))
     if want and not candidates:
         label = (getattr(entity, "title", "") or getattr(entity, "username", "") or "")[:50]
@@ -851,7 +925,8 @@ async def find_movie_group_in_channel(client, entity, limit: int = 30, title: st
     return merge_resolution_groups(selected)
 
 
-async def find_video_near(client, channel_id: int, msg_id: int, title: str):
+async def find_video_near(client, channel_id: int, msg_id: int, title: str,
+                          want_year: str = ""):
     """Linked posts often contain a photo, then the video in the next post."""
     ids = [msg_id - 1, msg_id, msg_id + 1, msg_id + 2]
     try:
@@ -861,31 +936,47 @@ async def find_video_near(client, channel_id: int, msg_id: int, title: str):
     messages = [
         m for m in (got or []) if m and not isinstance(m, MessageService)
     ]
-    videos = [m for m in messages if is_video_msg(m) and is_forwardable(m)]
+    videos = [m for m in messages if is_likely_movie(m)]
     if not videos:
         return None
     want = compact_key(title)
+    if not want:
+        return None
 
     def score_of(msg):
+        scores = []
         got_title = compact_key(caption_title(getattr(msg, "message", "")))
-        return (
-            difflib.SequenceMatcher(None, want, got_title).ratio()
-            if want and got_title else 0.0
+        if got_title:
+            scores.append(difflib.SequenceMatcher(None, want, got_title).ratio())
+        got_file = compact_key(title_from_filename(video_file_name(msg)))
+        if got_file:
+            scores.append(difflib.SequenceMatcher(None, want, got_file).ratio())
+        if not scores:
+            return 0.0
+        score = max(scores)
+        got_year = text_year(
+            video_file_name(msg) + " " + (getattr(msg, "message", "") or "")
         )
+        if want_year and got_year:
+            if got_year != want_year:
+                return 0.0
+            score += 0.15
+        return score
 
     best = max(videos, key=score_of)
-    if want and score_of(best) < 0.62:
+    if score_of(best) < INVITE_MATCH_MIN:
         return None
     photos = [
         m for m in messages if getattr(m, "photo", None) is not None and is_forwardable(m)
     ]
     photo = max(photos, key=score_of) if photos else None
-    if photo is not None and want and score_of(photo) < 0.62:
+    if photo is not None and score_of(photo) < INVITE_MATCH_MIN:
         photo = None
     return ([photo, best] if photo else [best])
 
 
-async def resolve_linked_video(client, channel_id, msg_id: int, title: str):
+async def resolve_linked_video(client, channel_id, msg_id: int, title: str,
+                               want_year: str = ""):
     """Follow photo-only mirror links until a matching video is found."""
     seen = set()
     entity = channel_id
@@ -904,9 +995,12 @@ async def resolve_linked_video(client, channel_id, msg_id: int, title: str):
         if not found:
             return None, entity
         entity = getattr(found[0], "chat", entity)
-        if movie_messages(found):
+        # Only accept the linked post when it actually holds a movie file;
+        # an ad/trailer video in the same post must not stop the search.
+        if any(is_likely_movie(m) for m in found):
             return found, entity
-        nearby = await find_video_near(client, channel_id, int(msg_id), title)
+        nearby = await find_video_near(client, channel_id, int(msg_id), title,
+                                       want_year)
         if nearby:
             return nearby, entity
         nested = find_movie_link(getattr(found[0], "message", "") or "")
@@ -925,7 +1019,8 @@ async def build_item(client, label: str, source_entity, group):
     source_display = caption_title(caption).strip()
     source_is_homie = needs_homie(label)
 
-    direct_videos = movie_messages(group)
+    direct_videos = [m for m in movie_messages(group) if is_likely_movie(m)]
+    want_year = movie_year(group)
     tme_link = find_movie_link(caption)
     invite = find_invite_link(caption)
     marker = has_movie_marker(caption)
@@ -937,6 +1032,7 @@ async def build_item(client, label: str, source_entity, group):
         # number only; the movie name lives in the document filename.
         display = file_display
     title_key = match_key(display) or match_key(caption)
+    match_title = file_display or display
 
     if is_series(display) or is_series(caption):
         return None, "series — @UwinzawnyuntBot ဆီ မပို့ဘူး"
@@ -962,7 +1058,7 @@ async def build_item(client, label: str, source_entity, group):
             ]
             if not found:
                 return None, "link post မရပါ"
-            if movie_messages(found):
+            if any(is_likely_movie(m) for m in found):
                 post_messages = found
                 try:
                     post_entity = await client.get_entity(channel_id)
@@ -972,7 +1068,7 @@ async def build_item(client, label: str, source_entity, group):
                 resolved = True
             else:
                 linked, linked_entity = await resolve_linked_video(
-                    client, channel_id, int(msg_id), display
+                    client, channel_id, int(msg_id), match_title, want_year
                 )
                 if linked:
                     post_messages = linked
@@ -980,7 +1076,7 @@ async def build_item(client, label: str, source_entity, group):
                     poster_entity = linked_entity
                     resolved = True
                 else:
-                    tme_error = "link post မှာ ဗီဒီယို မပါပါ"
+                    tme_error = "link post မှာ ဇာတ်ကား ဗီဒီယို မပါပါ"
         except Exception as exc:
             tme_error = "link read failed: " + safe_err(exc)
 
@@ -990,7 +1086,7 @@ async def build_item(client, label: str, source_entity, group):
                 open_peer(client, invite), 25)
             found = await asyncio.wait_for(
                 find_movie_group_in_channel(
-                    client, post_entity, INVITE_SCAN_LIMIT, display
+                    client, post_entity, INVITE_SCAN_LIMIT, match_title, want_year
                 ),
                 20,
             )
@@ -1044,10 +1140,23 @@ async def build_item(client, label: str, source_entity, group):
         return None, "no title"
     if is_series(display) or is_series(caption):
         return None, "series — @UwinzawnyuntBot ဆီ မပို့ဘူး"
+    if is_ad_text(caption):
+        return None, "ကြော်ငြာ/ဂိမ်း post — မပို့ဘူး"
 
-    videos = movie_messages(post_messages)
+    file_display = movie_file_title(post_messages) or movie_file_title(group)
+    if needs_homie(label) and file_display:
+        # Deep caption (the movie file name) is the reliable English title:
+        # mwmain posts use localized captions, which do not match HomieTV.
+        display = file_display
+        title_key = match_key(display) or match_key(caption)
+        if not title_key:
+            return None, "no title"
+        if is_series(display) or is_series(caption):
+            return None, "series — @UwinzawnyuntBot ဆီ မပို့ဘူး"
+
+    videos = [m for m in movie_messages(post_messages) if is_likely_movie(m)]
     if not videos:
-        return None, tme_error or "no movie file"
+        return None, tme_error or "ဇာတ်ကား ဗီဒီယို မဟုတ်ပါ (ကြော်ငြာ/ပိုတို) — မပို့ဘူး"
     if not all(is_forwardable(m) for m in post_messages):
         return None, "forwarding disabled"
 
@@ -1068,9 +1177,14 @@ async def build_item(client, label: str, source_entity, group):
         if key_value and key_value != title_key and key_value not in alias_keys:
             alias_keys.append(key_value)
     if source_is_homie:
-        # mwmain/bcm posts must not supply their own poster. The scan fills
-        # poster_url from HomieTV, then TMDB, and skips when neither has one.
-        poster_id = 0
+        # mwmain/bcm posts: the scan fills poster_url from TMDB, then HomieTV.
+        # The source photo stays only as the last resort.
+        poster = best_photo(post_messages) or best_photo(group)
+        if poster is not None:
+            poster_entity = post_entity if best_photo(post_messages) else source_entity
+            poster_id = poster.id
+        else:
+            poster_id = 0
     else:
         poster = best_photo(post_messages)
         if poster is not None:
@@ -1080,8 +1194,7 @@ async def build_item(client, label: str, source_entity, group):
             poster_entity = source_entity
         if poster is None:
             # No usable source photo (common for invite-only posts): allow the
-            # same HomieTV -> TMDB poster fallback used by mwmain/bcm.
-            need_homie = True
+            # same TMDB -> HomieTV poster fallback used by mwmain/bcm.
             poster_id = 0
         else:
             poster_id = poster.id
@@ -1102,6 +1215,7 @@ async def build_item(client, label: str, source_entity, group):
         "poster_proxy": poster_proxy,
         "poster_id": poster_id,
         "need_homie": need_homie,
+        "need_poster": True,
         "video_ids": [m.id for m in videos],
         "sigs": [s for m in post_messages if (s := file_sig(m))],
         "last_id": watch_id,
@@ -1549,14 +1663,22 @@ async def tmdb_movie(title: str):
                 for row in (res.json() or {}).get("results") or []:
                     if not row.get("poster_path"):
                         continue
-                    score = difflib.SequenceMatcher(
-                        None,
-                        match_key(title),
-                        match_key(str(row.get("title") or "")),
-                    ).ratio()
+                    row_title = str(row.get("title") or "")
+                    row_original = str(row.get("original_title") or "")
+                    score = max(
+                        difflib.SequenceMatcher(
+                            None, match_key(base), match_key(row_title)
+                        ).ratio(),
+                        difflib.SequenceMatcher(
+                            None, match_key(base), match_key(row_original)
+                        ).ratio(),
+                    )
                     row_year = str(row.get("release_date") or "")[:4]
-                    if year and row_year == year:
-                        score += 0.15
+                    if year:
+                        if row_year == year:
+                            score += 0.2
+                        elif row_year:
+                            score -= 0.2
                     if best is None or score > best[0]:
                         best = (score, row)
                 if best and best[0] >= 0.62:
@@ -1941,33 +2063,45 @@ async def scan_once(client, state: State, dry_run: bool) -> None:
                     state.mark(keys)
                 continue
 
-            if item.get("need_homie"):
+            if item.get("need_poster"):
                 lookup_title = item.get("homie_title") or item["title"]
-                homie = await homietv_movie(lookup_title)
+                poster_set = False
+                # 1) TMDB first: poster searched by movie name + year.
+                tmdb_title = lookup_title
+                if item.get("movie_year"):
+                    tmdb_title = lookup_title + " (" + str(item["movie_year"]) + ")"
+                tmdb = await tmdb_movie(tmdb_title)
+                if tmdb:
+                    item["poster_url"] = tmdb["image"]
+                    item["poster_proxy"] = ""
+                    poster_set = True
+                    if not item.get("synopsis") and tmdb.get("synopsis"):
+                        item["synopsis"] = tmdb["synopsis"]
+                    log("   TMDB poster: " + tmdb["title"][:60])
+                # 2) HomieTV fallback; it also supplies the synopsis for the
+                # Homie-only channels.
+                homie = None
+                if item.get("need_homie") or not poster_set:
+                    homie = await homietv_movie(lookup_title)
                 if homie:
-                    item["title"] = homie_display_title(homie["title"])
-                    if homie.get("image"):
+                    if item.get("need_homie"):
+                        item["title"] = homie_display_title(homie["title"])
+                    if not poster_set and homie.get("image"):
                         item["poster_url"] = homie["image"]
                         item["poster_proxy"] = homie.get("proxy_image", "")
+                        poster_set = True
                         log("   HomieTV poster: " + homie["title"][:60])
-                    if homie.get("synopsis"):
+                    if item.get("need_homie") and homie.get("synopsis"):
                         item["synopsis"] = homie["synopsis"]
-                if not item.get("poster_url"):
-                    tmdb_title = lookup_title
-                    if item.get("movie_year"):
-                        tmdb_title = lookup_title + " (" + str(item["movie_year"]) + ")"
-                    tmdb = await tmdb_movie(tmdb_title)
-                    if tmdb:
-                        item["poster_url"] = tmdb["image"]
-                        item["poster_proxy"] = ""
-                        if not item.get("synopsis"):
-                            item["synopsis"] = tmdb["synopsis"]
-                        log("   HomieTV မရ — TMDB poster: " + tmdb["title"][:60])
-                if not item.get("poster_url"):
-                    log(f"   SKIP {gid}: ပိုစတာမရှိ — Bot ဆီ မပို့ဘူး")
-                    if not dry_run:
-                        advance(gid)
-                    continue
+                # 3) Last resort: a clear photo already in the source post.
+                if not poster_set:
+                    if item.get("poster_id"):
+                        log("   TMDB မရ — source ဓာတ်ပုံကို ပိုစတာအဖြစ် သုံးမယ်")
+                    else:
+                        log(f"   SKIP {gid}: ပိုစတာမရှိ — Bot ဆီ မပို့ဘူး")
+                        if not dry_run:
+                            advance(gid)
+                        continue
 
             final_key = match_key(item["title"])
             if final_key:
