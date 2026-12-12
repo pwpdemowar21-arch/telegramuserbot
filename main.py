@@ -1013,7 +1013,7 @@ async def run_posterfix(rep, arg):
             pass
 
     started = time.time()
-    scanned = candidates = edited = skipped = 0
+    scanned = candidates = edited = reposted = skipped = 0
     planned = []
     misses = []
     errors = []
@@ -1079,35 +1079,77 @@ async def run_posterfix(rep, arg):
                         continue
                     try:
                         raw = await asyncio.to_thread(watcher.download_image, data["image"])
-                        upload = watcher.photo_upload(raw)
-                        try:
+
+                        async def apply_edit():
                             await client.edit_message(
                                 entity,
                                 msg.id,
-                                file=upload,
+                                file=watcher.photo_upload(raw),
                                 text=caption,
                                 formatting_entities=msg.entities or [],
                                 buttons=msg.reply_markup,
                                 parse_mode=None,
                             )
+
+                        try:
+                            await apply_edit()
                         except FloodWaitError as exc:
                             wait = int(getattr(exc, "seconds", 30) or 30) + 3
                             await _status(f"⏳ FloodWait {wait}s — ခဏစောင့်ပါ", force=True)
                             await asyncio.sleep(wait)
-                            upload = watcher.photo_upload(raw)
-                            await client.edit_message(
-                                entity,
-                                msg.id,
-                                file=upload,
-                                text=caption,
-                                formatting_entities=msg.entities or [],
-                                buttons=msg.reply_markup,
-                                parse_mode=None,
-                            )
+                            await apply_edit()
                         edited += 1
                     except Exception as exc:
-                        errors.append(f"{msg.id}: {type(exc).__name__}")
-                        logger.warning(f"posterfix edit {msg.id}: {type(exc).__name__}: {exc}")
+                        name = type(exc).__name__
+                        if name in (
+                            "MessageAuthorRequiredError",
+                            "MessageEditTimeExpiredError",
+                        ):
+                            # Telegram refused the media edit. Post the new
+                            # photo first, then remove the old post only after
+                            # the new one exists, so a failure never loses it.
+                            try:
+                                sent = await client.send_file(
+                                    entity,
+                                    watcher.photo_upload(raw),
+                                    caption=caption,
+                                    formatting_entities=msg.entities or [],
+                                    buttons=msg.reply_markup,
+                                    parse_mode=None,
+                                )
+                            except FloodWaitError as exc2:
+                                await asyncio.sleep(int(getattr(exc2, "seconds", 30) or 30) + 3)
+                                sent = await client.send_file(
+                                    entity,
+                                    watcher.photo_upload(raw),
+                                    caption=caption,
+                                    formatting_entities=msg.entities or [],
+                                    buttons=msg.reply_markup,
+                                    parse_mode=None,
+                                )
+                            try:
+                                await client.delete_messages(entity, [msg.id])
+                            except FloodWaitError as exc2:
+                                await asyncio.sleep(int(getattr(exc2, "seconds", 30) or 30) + 3)
+                                await client.delete_messages(entity, [msg.id])
+                            except Exception as exc2:
+                                # New post is already live; just report that
+                                # the stale one could not be removed.
+                                errors.append(
+                                    f"{msg.id}: old post delete {type(exc2).__name__}"
+                                )
+                            reposted += 1
+                            logger.info(
+                                "posterfix repost %s -> %s"
+                                % (msg.id, getattr(sent, "id", "?"))
+                            )
+                        elif name == "MessageNotModifiedError":
+                            skipped += 1
+                        else:
+                            errors.append(f"{msg.id}: {name}")
+                            logger.warning(
+                                f"posterfix edit {msg.id}: {name}: {exc}"
+                            )
                     await asyncio.sleep(POSTERFIX_DELAY)
             finally:
                 try:
@@ -1129,6 +1171,7 @@ async def run_posterfix(rep, arg):
             "candidates": candidates,
             "planned": planned[:200],
             "edited": edited,
+            "reposted": reposted,
             "misses": misses[:200],
             "skipped": skipped,
             "errors": errors[:50],
@@ -1143,6 +1186,7 @@ async def run_posterfix(rep, arg):
         f"👀 စစ်ခဲ့: **{scanned}** | ခေါင်းစဉ်ရ: **{candidates}**",
         f"🎯 TMDB တွေ့: **{len(planned)}**",
         f"✍️ edit လုပ်: **{edited}**" if live else "",
+        f"♻️ edit မရ — delete+repost: **{reposted}**" if reposted else "",
         f"❔ ခေါင်းစဉ် မကိုက်/ကျော်: **{skipped}**",
         f"🚫 TMDB မတွေ့: **{len(misses)}**",
     ]
