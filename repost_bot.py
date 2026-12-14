@@ -863,8 +863,7 @@ def process_messages(messages, preview_only=False, batch=False):
         if message_id:
             link = target_link(message_id)
             log("POSTED", "msg_id=" + str(message_id))
-            if not from_link:
-                send(reply_chat, "✅ တင်ပြီးပါပြီ။\n" + (link or ""))
+            send(reply_chat, "✅ တင်ပြီးပါပြီ။\n" + (link or ""))
         else:
             log("POST_FAIL")
             send(reply_chat, "❌ Channel မှာ တင်မရပါ။ Bot admin right / media ပြန်စစ်ပါ။")
