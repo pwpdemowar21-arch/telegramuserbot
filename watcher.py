@@ -133,6 +133,20 @@ HOMIE_SOURCES = [
 def needs_homie(label: str) -> bool:
     low = (label or "").lower().lstrip("@")
     return any(low == s.lstrip("@") or s.lstrip("@") in low for s in HOMIE_SOURCES)
+
+
+# Sources that should prefer TMDB poster + TMDB synopsis (translated to Burmese)
+# over the source post's own photo/caption.
+TMDB_PREFERRED_SOURCES = [
+    s.strip().lower()
+    for s in os.environ.get("TMDB_PREFERRED_SOURCES", "@LCMC4U,@lcmc4u").split(",")
+    if s.strip()
+]
+
+
+def prefer_tmdb(label: str) -> bool:
+    low = (label or "").lower().lstrip("@")
+    return any(low == s.lstrip("@") or s.lstrip("@") in low for s in TMDB_PREFERRED_SOURCES)
 JINA_PREFIX = "https://r.jina.ai/"
 HOMIE_CACHE_SECONDS = float(os.environ.get("HOMIE_CACHE_SECONDS", "1800"))
 
@@ -524,7 +538,11 @@ def is_likely_movie(msg) -> bool:
 
 
 def clean_synopsis(text: str, title: str = "") -> str:
-    """Keep Burmese synopsis lines; drop links, title echo and separator junk."""
+    """Keep synopsis lines; drop links, title echo and separator junk.
+
+    For TMDB-preferred sources we want the TMDB overview (English) to survive
+    this filter so resolve_synopsis() can translate it to Burmese.
+    """
     lines = []
     tkey = norm_title(title)
     for raw in (text or "").splitlines():
@@ -1176,9 +1194,11 @@ async def build_item(client, label: str, source_entity, group):
         key_value = match_key(value)
         if key_value and key_value != title_key and key_value not in alias_keys:
             alias_keys.append(key_value)
-    if source_is_homie:
+    tmdb_pref = prefer_tmdb(label)
+    if source_is_homie or tmdb_pref:
         # mwmain/bcm posts: the scan fills poster_url from TMDB, then HomieTV.
-        # The source photo stays only as the last resort.
+        # TMDB-preferred sources (e.g. LCMC4U) also skip the source photo and
+        # take the poster from TMDB. The source photo stays only as last resort.
         poster = best_photo(post_messages) or best_photo(group)
         if poster is not None:
             poster_entity = post_entity if best_photo(post_messages) else source_entity
@@ -1216,6 +1236,7 @@ async def build_item(client, label: str, source_entity, group):
         "poster_id": poster_id,
         "need_homie": need_homie,
         "need_poster": True,
+        "prefer_tmdb": prefer_tmdb(label),
         "video_ids": [m.id for m in videos],
         "sigs": [s for m in post_messages if (s := file_sig(m))],
         "last_id": watch_id,
@@ -1784,8 +1805,31 @@ async def translate_synopsis(text: str) -> str:
     return text
 
 
-async def resolve_synopsis(client, title: str, source_synopsis: str):
+async def resolve_synopsis(client, title: str, source_synopsis: str, prefer_tmdb_syn: bool = False):
     syn = clean_synopsis(source_synopsis, title)
+    # For TMDB-preferred sources, try TMDB overview first (then translate to
+    # Burmese) instead of trusting the source caption synopsis.
+    if prefer_tmdb_syn:
+        log("ဇာတ်ညွှန်း TMDB ကနေ ယူပြီး ဘာသာပြန်မယ်")
+        try:
+            found = await tmdb_lookup(title)
+        except Exception as exc:
+            log("TMDB lookup error: " + safe_err(exc))
+            found = ""
+        if len(found) >= 40:
+            return await translate_synopsis(found), "tmdb"
+        # fall back to source / homie if TMDB has no overview
+        if len(syn) >= 40:
+            return await translate_synopsis(syn), "source"
+        try:
+            found = await homietv_lookup(title)
+        except Exception as exc:
+            log("HomieTV lookup error: " + safe_err(exc))
+            found = ""
+        if len(found) >= 40:
+            return await translate_synopsis(found), "homietv"
+        return "", "none"
+
     if len(syn) >= 40:
         return await translate_synopsis(syn), "source"
     log("ဇာတ်ညွှန်း ရင်းမြစ်မှာ မရှိသေး — fallback ရှာပါမယ်")
@@ -1798,6 +1842,7 @@ async def resolve_synopsis(client, title: str, source_synopsis: str):
         if len(found) >= 40:
             return await translate_synopsis(found), label
     return "", "none"
+
 
 
 # ---------------------------------------------------------------------------
@@ -1855,7 +1900,8 @@ async def publish_item(client, bot, item):
         before = latest[0].id if latest else 0
 
         synopsis, source = await resolve_synopsis(
-            client, item["title"], item.get("synopsis", "")
+            client, item["title"], item.get("synopsis", ""),
+            prefer_tmdb_syn=bool(item.get("prefer_tmdb")),
         )
         caption = item["title"]
         if synopsis:
@@ -2094,7 +2140,14 @@ async def scan_once(client, state: State, dry_run: bool) -> None:
                     if item.get("need_homie") and homie.get("synopsis"):
                         item["synopsis"] = homie["synopsis"]
                 # 3) Last resort: a clear photo already in the source post.
+                # For TMDB-preferred sources, never fall back to the source
+                # photo (we want a TMDB poster, not the channel's own one).
                 if not poster_set:
+                    if item.get("prefer_tmdb"):
+                        log(f"   SKIP {gid}: TMDB poster မတွေ့ — source ပုံကို မသုံးဘူး")
+                        if not dry_run:
+                            advance(gid)
+                        continue
                     if item.get("poster_id"):
                         log("   TMDB မရ — source ဓာတ်ပုံကို ပိုစတာအဖြစ် သုံးမယ်")
                     else:
