@@ -636,7 +636,7 @@ def target_link(message_id):
     return "https://t.me/c/%s/%s" % (num, message_id)
 
 
-_member_cache = {"ts": 0.0, "ok": False}
+_member_cache = {"ts": 0.0, "ok": False, "linked_chat_id": None}
 
 
 def bot_can_post():
@@ -646,6 +646,7 @@ def bot_can_post():
     bot_id = me.get("id")
     chat = (api("getChat", {"chat_id": TARGET}) or {}).get("result") or {}
     chat_id = chat.get("id")
+    linked_chat_id = chat.get("linked_chat_id")
     ok = False
     if bot_id and chat_id:
         mem = (api("getChatMember", {
@@ -655,8 +656,41 @@ def bot_can_post():
         can_post = mem.get("can_post_messages")
         ok = status in ("administrator", "creator") and (
             can_post is not False)
-    _member_cache.update(ts=time.time(), ok=ok)
+    _member_cache.update(ts=time.time(), ok=ok, linked_chat_id=linked_chat_id)
     return ok
+
+
+def linked_discussion_chat():
+    if time.time() - _member_cache["ts"] >= 600:
+        bot_can_post()
+    cid = _member_cache.get("linked_chat_id")
+    if cid:
+        return cid
+    chat = (api("getChat", {"chat_id": TARGET}) or {}).get("result") or {}
+    cid = chat.get("linked_chat_id")
+    if cid:
+        _member_cache["linked_chat_id"] = cid
+    return cid
+
+
+def comment_on_post(message_id, text="✅ တင်ပြီးပါပြီ။"):
+    """Best-effort: comment under the channel post in the linked discussion group."""
+    if not message_id:
+        return False
+    disc = linked_discussion_chat()
+    if not disc:
+        log("COMMENT_SKIP no linked discussion group for target")
+        return False
+    res = api("sendMessage", {
+        "chat_id": disc,
+        "text": text,
+        "reply_parameters": {"message_id": int(message_id)},
+    })
+    if res.get("ok"):
+        return True
+    log("COMMENT_FAIL", str(res.get("error_code")),
+        str((res.get("description") or ""))[:160])
+    return False
 
 
 def copy_single(msg, caption):
@@ -863,7 +897,13 @@ def process_messages(messages, preview_only=False, batch=False):
         if message_id:
             link = target_link(message_id)
             log("POSTED", "msg_id=" + str(message_id))
-            send(reply_chat, "✅ တင်ပြီးပါပြီ။\n" + (link or ""))
+            # Comment under the channel post (needs linked discussion group).
+            commented = comment_on_post(message_id, "✅ တင်ပြီးပါပြီ။")
+            if not from_link:
+                note = "✅ တင်ပြီးပါပြီ။"
+                if commented:
+                    note += " (comment လည်း ထည့်ပြီး)"
+                send(reply_chat, note + "\n" + (link or ""))
         else:
             log("POST_FAIL")
             send(reply_chat, "❌ Channel မှာ တင်မရပါ။ Bot admin right / media ပြန်စစ်ပါ။")
