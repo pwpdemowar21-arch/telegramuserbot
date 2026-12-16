@@ -378,6 +378,12 @@ def media_items(msg):
     return [(kind, fid) for kind, fid in items if fid]
 
 
+def is_photo_only(messages):
+    """True when post/album has photo(s) but no video/animation."""
+    kinds = [k for msg in messages for k, _ in media_items(msg)]
+    return bool(kinds) and all(k == "photo" for k in kinds)
+
+
 def is_movie_post(msg):
     """Only process media posts or forwarded posts, never random DM text."""
     if media_items(msg):
@@ -524,18 +530,20 @@ def _batch_finished():
     return bool(expected) and seen >= expected
 
 
-def _batch_step(reply_chat, count, stop_word=False):
+def _batch_step(reply_chat, count, stop_word=False, skip_word=False):
     """Count processed source posts and close the batch when done."""
     _batch_seen(count)
     seen = int(PENDING_LINK.get("seen") or 0)
     expected = int(PENDING_LINK.get("expected") or 0)
+    if skip_word:
+        send(reply_chat, "⏭️ ပုံပဲပါတာမို့ ကျော်လိုက်တယ် (%d/%d)။" % (seen, expected))
     if expected and seen and seen % 20 == 0 and seen < expected:
-        send(reply_chat, "📤 %d/%d တင်ပြီး..." % (seen, expected))
+        send(reply_chat, "📤 %d/%d စစ်ပြီး..." % (seen, expected))
     if _batch_finished():
         if stop_word:
             send(reply_chat, "🛑 ရပ်ပြီးပါပြီ (%d/%d)။" % (seen, expected))
         else:
-            send(reply_chat, "🎉 လင့်ထဲက post %d ခု အားလုံး တင်ပြီးပါပြီ။"
+            send(reply_chat, "🎉 လင့်ထဲက post %d ခု အားလုံး စစ်ပြီးပါပြီ။"
                  % expected)
         log("BATCH_DONE", "seen=" + str(seen), "expected=" + str(expected))
         clear_pending_link()
@@ -882,6 +890,13 @@ def process_messages(messages, preview_only=False, batch=False):
     if from_link and not media_items(first) and not source.strip():
         log("BATCH_SKIP", "msg_id=" + str(first.get("message_id")))
         _batch_step(reply_chat, len(messages))
+        return
+
+    # Link batch: skip photo-only posts (no video). Keep video/photo albums.
+    if from_link and is_photo_only(messages):
+        log("BATCH_SKIP_PHOTO_ONLY", "msg_id=" + str(first.get("message_id")),
+            "count=" + str(len(messages)))
+        _batch_step(reply_chat, len(messages), skip_word=True)
         return
     try:
         if not preview_only and not from_link:
