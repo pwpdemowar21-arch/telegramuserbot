@@ -60,6 +60,14 @@ ALLOWED_USERS = {
     if x.strip().lstrip("-").isdigit()
 }
 
+# Ignore forwards coming from these source chats (e.g. music library) so they
+# are not rewritten/reposted by this movie-recap bot.
+_IGNORE_RAW = os.getenv("REPOST_IGNORE_SOURCES", "@wznmusiclibary,-1003785717514")
+REPOST_IGNORE_SOURCES = {
+    x.strip().lower().lstrip("@") for x in _IGNORE_RAW.replace(";", ",").split(",")
+    if x.strip()
+}
+
 GROQ_KEY = os.getenv("REPOST_GROQ_API_KEY", os.getenv("GROQ_API_KEY", "")).strip()
 GROQ_MODEL = os.getenv("REPOST_GROQ_MODEL", "openai/gpt-oss-120b").strip()
 OPENROUTER_KEY = os.getenv("OPENROUTER_API_KEY", "").strip()
@@ -922,6 +930,19 @@ def is_allowed(msg):
     return bool(bridge and user_id == bridge)
 
 
+def is_ignored_source(msg):
+    fwd = (msg.get("forward_from_chat") or {}) if isinstance(msg, dict) else {}
+    if not fwd:
+        return False
+    cid = str(fwd.get("id") or "").strip().lower()
+    uname = str(fwd.get("username") or "").strip().lower().lstrip("@")
+    if cid and cid in REPOST_IGNORE_SOURCES:
+        return True
+    if uname and uname in REPOST_IGNORE_SOURCES:
+        return True
+    return False
+
+
 def run():
     if not TOKEN:
         log("REPOST_BOT_TOKEN_MISSING — repost bot skipped")
@@ -948,6 +969,10 @@ def run():
                     continue
                 if not is_allowed(msg):
                     send(msg["chat"]["id"], "ဒီ bot ကို သုံးခွင့် မရှိပါ။")
+                    continue
+                if is_ignored_source(msg):
+                    log("IGNORE forwarded from music/source channel",
+                        "chat=" + str((msg.get("forward_from_chat") or {}).get("id")))
                     continue
                 text = (msg.get("text") or "").strip()
                 if text.startswith("/"):
