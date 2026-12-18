@@ -14,9 +14,12 @@ year first, then the HomieTV movie catalog, and the source post's own photo is
 only kept as the last resort. @mwmainchannel007 and @bcm12345678 take their
 synopsis from the HomieTV catalog. The video always comes from the source post,
 and ad/trailer/sample clips are never forwarded in place of the movie.
-Video thumbnails are never used as posters. Series are skipped. Before
-posting, a movie is checked read-only against the target channel, the bot DM
-and Saved Messages. Posted movies are recorded in Saved Messages.
+Video thumbnails are never used as posters. Series are skipped. Every invite
+link in a post is checked, and invite links found inside those channels are
+followed as well (bounded by MAX_INVITE_LINKS/INVITE_DEPTH), so a movie behind
+2-3 nested invites is still found. Before posting, a movie is checked read-only
+against the target channel, the bot DM and Saved Messages. Posted movies are
+recorded in Saved Messages.
 
 Credentials come from the environment only. No key, hash or session is
 hardcoded or printed.
@@ -84,6 +87,11 @@ MAX_SEEN_KEYS = int(os.environ.get("MAX_SEEN_KEYS", "3000"))
 MIN_MOVIE_SECONDS = int(os.environ.get("MIN_MOVIE_SECONDS", "600"))
 # Title-similarity floor when resolving a movie from an invite/link channel.
 INVITE_MATCH_MIN = float(os.environ.get("INVITE_MATCH_MIN", "0.68"))
+# One post may carry several invite links, and an invite channel often holds
+# only further invite links. Follow them in a bounded breadth-first walk.
+MAX_INVITE_LINKS = int(os.environ.get("MAX_INVITE_LINKS", "12"))
+INVITE_DEPTH = int(os.environ.get("INVITE_DEPTH", "3"))
+INVITE_NESTED_SCAN_LIMIT = int(os.environ.get("INVITE_NESTED_SCAN_LIMIT", "80"))
 TMDB_API_KEY = os.environ.get("TMDB_API_KEY", "").strip()
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
 GROQ_MODEL = os.environ.get("WATCH_GROQ_MODEL", "openai/gpt-oss-120b")
@@ -315,11 +323,26 @@ def find_movie_link(caption: str):
     return None
 
 
+def find_invite_links(caption: str):
+    """Every unique invite link in a post, in the order it appears."""
+    links = []
+    seen = set()
+    for match in INVITE_RE.finditer(caption or ""):
+        invite_hash = match.group(1)
+        if invite_hash in seen:
+            continue
+        seen.add(invite_hash)
+        links.append("https://t.me/+" + invite_hash)
+    return links
+
+
 def find_invite_link(caption: str):
-    match = INVITE_RE.search(caption or "")
-    if not match:
-        return None
-    return "https://t.me/+" + match.group(1)
+    links = find_invite_links(caption or "")
+    return links[0] if links else None
+
+
+def invite_hash(link: str) -> str:
+    return str(link or "").rsplit("/", 1)[-1]
 
 
 _JOINED_INVITES = set()
@@ -357,6 +380,30 @@ async def open_peer(client, raw, allow_join=True):
     if getattr(entity, "id", None) is None:
         raise error or ValueError("invite read failed")
     return entity
+
+
+async def invite_links_in_peer(client, entity, limit: int = None) -> list:
+    """Invite links posted inside an invite channel/group.
+
+    @mwmainchannel007 often links to a hub channel whose posts carry two or
+    three further invite links; the movie itself lives behind one of those.
+    """
+    cap = limit or INVITE_NESTED_SCAN_LIMIT
+    found = []
+    seen = set()
+    try:
+        async for msg in client.iter_messages(entity, limit=cap):
+            for link in find_invite_links(getattr(msg, "message", "") or ""):
+                key = invite_hash(link)
+                if key in seen:
+                    continue
+                seen.add(key)
+                found.append(link)
+                if len(found) >= MAX_INVITE_LINKS:
+                    return found
+    except Exception as exc:
+        log("nested invite scan failed: " + safe_err(exc))
+    return found
 
 
 def telegram_link(entity, msg_id: int) -> str:
@@ -890,7 +937,8 @@ async def find_movie_group_in_channel(
     client, entity, limit: int = 30, title: str = "", want_year: str = ""
 ):
     groups = combine_photo_video_groups(
-        await collect_groups(client, entity, 0, limit)
+        # Invite hubs can hold the movie far back in their history.
+        await collect_groups(client, entity, 0, limit, after=None)
     )
     title = (title or "").strip()
     if not title:
@@ -1040,7 +1088,8 @@ async def build_item(client, label: str, source_entity, group):
     direct_videos = [m for m in movie_messages(group) if is_likely_movie(m)]
     want_year = movie_year(group)
     tme_link = find_movie_link(caption)
-    invite = find_invite_link(caption)
+    invites = find_invite_links(caption)
+    invite = invites[0] if invites else None
     marker = has_movie_marker(caption)
 
     file_display = movie_file_title(group)
@@ -1098,25 +1147,59 @@ async def build_item(client, label: str, source_entity, group):
         except Exception as exc:
             tme_error = "link read failed: " + safe_err(exc)
 
-    if not resolved and invite and (marker or not direct_videos):
-        try:
-            post_entity = await asyncio.wait_for(
-                open_peer(client, invite), 25)
-            found = await asyncio.wait_for(
-                find_movie_group_in_channel(
-                    client, post_entity, INVITE_SCAN_LIMIT, match_title, want_year
-                ),
-                20,
-            )
-        except Exception as exc:
-            reason = "invite read failed: " + safe_err(exc)
+    if not resolved and invites and (marker or not direct_videos):
+        # Follow every invite link in the post, then any invite links found
+        # inside those channels (depth-first hubs often hold 2-3 more links).
+        queue = list(invites)
+        seen_invites = set()
+        errors = []
+        budget = MAX_INVITE_LINKS
+        for _depth in range(INVITE_DEPTH):
+            if not queue or resolved or budget <= 0:
+                break
+            next_queue = []
+            for link in queue:
+                if resolved or budget <= 0:
+                    break
+                key = invite_hash(link)
+                if key in seen_invites:
+                    continue
+                seen_invites.add(key)
+                budget -= 1
+                try:
+                    peer = await asyncio.wait_for(open_peer(client, link), 25)
+                except Exception as exc:
+                    errors.append("invite read failed: " + safe_err(exc))
+                    continue
+                try:
+                    found = await asyncio.wait_for(
+                        find_movie_group_in_channel(
+                            client, peer, INVITE_SCAN_LIMIT, match_title, want_year
+                        ),
+                        20,
+                    )
+                except Exception as exc:
+                    errors.append("invite scan failed: " + safe_err(exc))
+                    continue
+                if found:
+                    post_messages = found
+                    post_entity = peer
+                    poster_entity = peer
+                    resolved = True
+                    log("   invite ထဲက ဇာတ်ကားရပြီ: " + str(
+                        getattr(peer, "username", "") or getattr(peer, "id", "")))
+                    break
+                for nested in await invite_links_in_peer(client, peer):
+                    nkey = invite_hash(nested)
+                    if (nkey not in seen_invites
+                            and invite_hash(nested) not in {
+                                invite_hash(x) for x in next_queue
+                            }):
+                        next_queue.append(nested)
+            queue = next_queue
+        if not resolved:
+            reason = errors[-1] if errors else "invite ထဲမှာ ဇာတ်ကား မတွေ့ဘူး"
             return None, (tme_error + " | " + reason) if tme_error else reason
-        if not found:
-            reason = "invite ထဲမှာ ဇာတ်ကား မတွေ့ဘူး"
-            return None, (tme_error + " | " + reason) if tme_error else reason
-        post_messages = found
-        poster_entity = post_entity
-        resolved = True
 
     if not resolved and source_is_homie and not direct_videos:
         return None, tme_error or "no movie link"
