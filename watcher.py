@@ -9,11 +9,13 @@ Publish flow (copied from movie-reposter, which is proven working):
     /cancel -> /newpost -> poster photo -> caption/synopsis -> a
             -> video file(s) -> a -> wait for bot confirmation
 
-Only forwardable posts are used. Posters are looked up on TMDB by title and
-year first, then the HomieTV movie catalog, and the source post's own photo is
-only kept as the last resort. @mwmainchannel007 and @bcm12345678 take their
-synopsis from the HomieTV catalog. The video always comes from the source post,
-and ad/trailer/sample clips are never forwarded in place of the movie.
+Only forwardable posts are used. The caption title is kept in English (the
+movie file name, HomieTV title or TMDB title), never the localized Burmese
+source caption. Posters are looked up on TMDB by title and year first, then the
+HomieTV movie catalog, and the source post's own photo is only kept as the last
+resort. Synopses are searched on HomieTV first, then TMDB, then the source
+caption, and the result is written in Burmese. The video always comes from the
+source post, and ad/trailer/sample clips are never forwarded in place of the movie.
 Video thumbnails are never used as posters. Series are skipped. Every invite
 link in a post is checked, and invite links found inside those channels are
 followed as well (bounded by MAX_INVITE_LINKS/INVITE_DEPTH), so a movie behind
@@ -107,6 +109,17 @@ BACKFILL_PER_RUN = int(os.environ.get("BACKFILL_PER_RUN", "10"))
 BACKFILL_SCAN_LIMIT = int(os.environ.get("BACKFILL_SCAN_LIMIT", "400"))
 BURMESE_RE = re.compile(r"[\u1000-\u109f]")
 LATIN_RE = re.compile(r"[A-Za-z]")
+
+
+def has_burmese(text: str) -> bool:
+    """True when a title/caption still carries Burmese script."""
+    return bool(BURMESE_RE.search(text or ""))
+
+
+def is_english_title(text: str) -> bool:
+    """A usable canonical title: Latin letters and no Burmese script."""
+    value = (text or "").strip()
+    return bool(LATIN_RE.search(value)) and not has_burmese(value)
 
 
 def _norm_source(value) -> str:
@@ -1245,6 +1258,12 @@ async def build_item(client, label: str, source_entity, group):
         return None, "ကြော်ငြာ/ဂိမ်း post — မပို့ဘူး"
 
     file_display = movie_file_title(post_messages) or movie_file_title(group)
+    if has_burmese(display) and is_english_title(file_display):
+        # Source captions often carry a localized Burmese title. The video
+        # file name is the reliable English/canonical title, so use it for
+        # the caption sent to the publishing bot.
+        display = file_display
+        title_key = match_key(display) or title_key
     if needs_homie(label) and file_display:
         # Deep caption (the movie file name) is the reliable English title:
         # mwmain posts use localized captions, which do not match HomieTV.
@@ -1889,41 +1908,29 @@ async def translate_synopsis(text: str) -> str:
 
 
 async def resolve_synopsis(client, title: str, source_synopsis: str, prefer_tmdb_syn: bool = False):
+    """HomieTV first, then TMDB, then the source caption; output is Burmese."""
     syn = clean_synopsis(source_synopsis, title)
-    # For TMDB-preferred sources, try TMDB overview first (then translate to
-    # Burmese) instead of trusting the source caption synopsis.
-    if prefer_tmdb_syn:
-        log("ဇာတ်ညွှန်း TMDB ကနေ ယူပြီး ဘာသာပြန်မယ်")
-        try:
-            found = await tmdb_lookup(title)
-        except Exception as exc:
-            log("TMDB lookup error: " + safe_err(exc))
-            found = ""
-        if len(found) >= 40:
-            return await translate_synopsis(found), "tmdb"
-        # fall back to source / homie if TMDB has no overview
-        if len(syn) >= 40:
-            return await translate_synopsis(syn), "source"
-        try:
-            found = await homietv_lookup(title)
-        except Exception as exc:
-            log("HomieTV lookup error: " + safe_err(exc))
-            found = ""
-        if len(found) >= 40:
-            return await translate_synopsis(found), "homietv"
-        return "", "none"
+    log("ဇာတ်ညွှန်း HomieTV မှာ ရှာပါမယ်")
+    try:
+        found = await homietv_lookup(title)
+    except Exception as exc:
+        log("HomieTV lookup error: " + safe_err(exc))
+        found = ""
+    if len(found) >= 40:
+        return await translate_synopsis(found), "homietv"
+
+    log("HomieTV မှာ မရ — TMDB ကနေ ဆက်ရှာပါမယ်")
+    try:
+        found = await tmdb_lookup(title)
+    except Exception as exc:
+        log("TMDB lookup error: " + safe_err(exc))
+        found = ""
+    if len(found) >= 40:
+        return await translate_synopsis(found), "tmdb"
 
     if len(syn) >= 40:
+        log("TMDB မှာလည်း မရ — မူရင်း caption ကနေ ယူပါမယ်")
         return await translate_synopsis(syn), "source"
-    log("ဇာတ်ညွှန်း ရင်းမြစ်မှာ မရှိသေး — fallback ရှာပါမယ်")
-    for label, lookup in (("HomieTV", homietv_lookup), ("TMDB", tmdb_lookup)):
-        try:
-            found = await lookup(title)
-        except Exception as exc:
-            log(label + " lookup error: " + safe_err(exc))
-            found = ""
-        if len(found) >= 40:
-            return await translate_synopsis(found), label
     return "", "none"
 
 
@@ -2210,11 +2217,15 @@ async def scan_once(client, state: State, dry_run: bool) -> None:
                 # 2) HomieTV fallback; it also supplies the synopsis for the
                 # Homie-only channels.
                 homie = None
-                if item.get("need_homie") or not poster_set:
+                if (item.get("need_homie") or not poster_set
+                        or has_burmese(item["title"])):
                     homie = await homietv_movie(lookup_title)
                 if homie:
-                    if item.get("need_homie"):
-                        item["title"] = homie_display_title(homie["title"])
+                    homie_title = homie_display_title(homie["title"])
+                    if (item.get("need_homie")
+                            or has_burmese(item["title"])) and is_english_title(homie_title):
+                        item["title"] = homie_title
+                        log("   English title: " + homie_title[:60])
                     if not poster_set and homie.get("image"):
                         item["poster_url"] = homie["image"]
                         item["poster_proxy"] = homie.get("proxy_image", "")
@@ -2222,6 +2233,10 @@ async def scan_once(client, state: State, dry_run: bool) -> None:
                         log("   HomieTV poster: " + homie["title"][:60])
                     if item.get("need_homie") and homie.get("synopsis"):
                         item["synopsis"] = homie["synopsis"]
+                if (has_burmese(item["title"]) and tmdb
+                        and is_english_title(tmdb.get("title", ""))):
+                    item["title"] = tmdb["title"]
+                    log("   English title: " + tmdb["title"][:60])
                 # 3) Last resort: a clear photo already in the source post.
                 # For TMDB-preferred sources, never fall back to the source
                 # photo (we want a TMDB poster, not the channel's own one).
