@@ -62,11 +62,18 @@ ALLOWED_USERS = {
 
 # Ignore forwards coming from these source chats (e.g. music library) so they
 # are not rewritten/reposted by this movie-recap bot.
-_IGNORE_RAW = os.getenv("REPOST_IGNORE_SOURCES", "@wznmusiclibary,-1003785717514")
+_IGNORE_RAW = os.getenv(
+    "REPOST_IGNORE_SOURCES",
+    "@wznmusiclibary,-1003785717514,@MyDatabasechannel,-1002831162525,"
+    + str(os.getenv("REPOST_TARGET_CHANNEL", "@ai18moviebywzncinemahub")).strip(),
+)
 REPOST_IGNORE_SOURCES = {
     x.strip().lower().lstrip("@") for x in _IGNORE_RAW.replace(";", ",").split(",")
     if x.strip()
 }
+_target_norm = str(os.getenv("REPOST_TARGET_CHANNEL", "@ai18moviebywzncinemahub") or "").strip().lower().lstrip("@")
+if _target_norm:
+    REPOST_IGNORE_SOURCES.add(_target_norm)
 
 GROQ_KEY = os.getenv("REPOST_GROQ_API_KEY", os.getenv("GROQ_API_KEY", "")).strip()
 GROQ_MODEL = os.getenv("REPOST_GROQ_MODEL", "openai/gpt-oss-120b").strip()
@@ -417,6 +424,11 @@ def _env_float(name, default, low, high):
 BATCH_COUNT = _env_int("REPOST_BATCH_COUNT", 100, 1, 200)
 POST_DELAY = _env_float("REPOST_POST_DELAY", 6.0, 0.0, 120.0)
 LINK_TIMEOUT = 900
+SEEN_PATH = os.path.join(ROOT, ".repost_seen.json")
+SEEN_MAX = _env_int("REPOST_SEEN_MAX", 5000, 100, 50000)
+_seen_lock = threading.Lock()
+_seen_cache = None
+STOP_ALL = [False]
 
 PENDING_LINK = {
     "chat": None, "ts": 0.0, "url": "", "bridge": None,
@@ -513,6 +525,74 @@ def configure_link_fetcher(fetcher):
 def clear_pending_link():
     PENDING_LINK.update(chat=None, ts=0.0, url="", bridge=None,
                         expected=0, seen=0, started=0.0, abort=False)
+
+
+def _load_seen():
+    global _seen_cache
+    if _seen_cache is not None:
+        return _seen_cache
+    try:
+        with open(SEEN_PATH, encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, list):
+            _seen_cache = [str(x) for x in data if x]
+        else:
+            _seen_cache = []
+    except Exception:
+        _seen_cache = []
+    return _seen_cache
+
+
+def _save_seen():
+    data = _load_seen()[-SEEN_MAX:]
+    tmp = SEEN_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False)
+    os.replace(tmp, SEEN_PATH)
+
+
+def seen_key_for(msg):
+    gid = msg.get("media_group_id")
+    if gid:
+        return "g:%s:%s" % ((msg.get("chat") or {}).get("id"), gid)
+    fchat = (msg.get("forward_from_chat") or {}).get("id")
+    fmid = msg.get("forward_from_message_id")
+    if fchat and fmid:
+        return "f:%s:%s" % (fchat, fmid)
+    origin = msg.get("forward_origin") or {}
+    omid = origin.get("message_id")
+    ochat = (origin.get("chat") or {}).get("id")
+    if ochat and omid:
+        return "fo:%s:%s" % (ochat, omid)
+    return "m:%s:%s" % ((msg.get("chat") or {}).get("id"), msg.get("message_id"))
+
+
+def seen_key_for_messages(messages):
+    for msg in messages or []:
+        key = seen_key_for(msg)
+        if key:
+            return key
+    return ""
+
+
+def is_seen(key):
+    if not key:
+        return False
+    with _seen_lock:
+        return key in _load_seen()
+
+
+def mark_seen(key):
+    if not key:
+        return False
+    with _seen_lock:
+        seen = _load_seen()
+        if key in seen:
+            return False
+        seen.append(key)
+        del seen[:-SEEN_MAX]
+        _save_seen()
+        return True
 
 
 def _batch_seen(count):
@@ -844,12 +924,28 @@ def handle_command(msg, text):
                           "(၁–၂၀၀)။" % BATCH_COUNT)
     elif cmd == "/stop":
         BATCH_STOP[0] = True
+        STOP_ALL[0] = True
+        BATCH_BUFFER.clear()
+        while True:
+            try:
+                BATCH_QUEUE.get_nowait()
+                BATCH_QUEUE.task_done()
+            except Exception:
+                break
         if PENDING_LINK.get("chat"):
             PENDING_LINK["abort"] = True
             PENDING_LINK["ts"] = time.time()
-            send(chat_id, "🛑 ရပ်လိုက်ပြီ — ကျန်တဲ့ post တွေ မတင်တော့ဘူး။")
-        else:
-            send(chat_id, "လုပ်နေတာ မရှိပါ။")
+            clear_pending_link()
+        send(chat_id, "🛑 ရပ်လိုက်ပြီ — auto repost ကို ခဏရပ်ထားမယ်။ /startrun နဲ့ ပြန်ဖွင့်နိုင်တယ်။")
+    elif cmd == "/startrun":
+        STOP_ALL[0] = False
+        BATCH_STOP[0] = False
+        send(chat_id, "▶️ repost ပြန်ဖွင့်လိုက်ပြီ။")
+    elif cmd == "/status":
+        send(chat_id,
+             "status\nstop_all=%s\nbatch_stop=%s\npending=%s\nseen=%s"
+             % (STOP_ALL[0], BATCH_STOP[0], bool(PENDING_LINK.get("chat")),
+                len(_load_seen())))
     elif cmd == "/test":
         target_msg = msg.get("reply_to_message") or msg
         source = rest or source_caption(target_msg)
@@ -878,6 +974,17 @@ def process_messages(messages, preview_only=False, batch=False):
         return
     if from_link and PENDING_LINK.get("abort"):
         _batch_step(reply_chat, len(messages), stop_word=True)
+        return
+    if (not preview_only) and STOP_ALL[0]:
+        if from_link:
+            _batch_step(reply_chat, len(messages), stop_word=True)
+        return
+
+    dup_key = "" if preview_only else seen_key_for_messages(messages)
+    if dup_key and is_seen(dup_key):
+        log("SKIP_DUPLICATE", dup_key)
+        if from_link:
+            _batch_step(reply_chat, len(messages), skip_word=True)
         return
 
     source = source_caption(first, messages)
@@ -918,6 +1025,8 @@ def process_messages(messages, preview_only=False, batch=False):
         message_id = post_movie(messages, caption)
         _last_post[0] = time.time()
         if message_id:
+            if dup_key:
+                mark_seen(dup_key)
             link = target_link(message_id)
             log("POSTED", "msg_id=" + str(message_id))
             # Comment under the channel post (needs linked discussion group).
@@ -946,15 +1055,28 @@ def is_allowed(msg):
 
 
 def is_ignored_source(msg):
-    fwd = (msg.get("forward_from_chat") or {}) if isinstance(msg, dict) else {}
-    if not fwd:
-        return False
-    cid = str(fwd.get("id") or "").strip().lower()
-    uname = str(fwd.get("username") or "").strip().lower().lstrip("@")
-    if cid and cid in REPOST_IGNORE_SOURCES:
-        return True
-    if uname and uname in REPOST_IGNORE_SOURCES:
-        return True
+    chats = []
+    if isinstance(msg, dict):
+        fwd = msg.get("forward_from_chat") or {}
+        if fwd:
+            chats.append(fwd)
+        origin = msg.get("forward_origin") or {}
+        oc = origin.get("chat") or {}
+        if oc:
+            chats.append(oc)
+        sc = msg.get("sender_chat") or {}
+        if sc:
+            chats.append(sc)
+    target_name = str(TARGET or "").strip().lower().lstrip("@")
+    for c in chats:
+        cid = str(c.get("id") or "").strip().lower()
+        uname = str(c.get("username") or "").strip().lower().lstrip("@")
+        if target_name and uname == target_name:
+            return True
+        if cid and cid in REPOST_IGNORE_SOURCES:
+            return True
+        if uname and uname in REPOST_IGNORE_SOURCES:
+            return True
     return False
 
 
@@ -986,12 +1108,14 @@ def run():
                     send(msg["chat"]["id"], "ဒီ bot ကို သုံးခွင့် မရှိပါ။")
                     continue
                 if is_ignored_source(msg):
-                    log("IGNORE forwarded from music/source channel",
-                        "chat=" + str((msg.get("forward_from_chat") or {}).get("id")))
+                    log("IGNORE forwarded from ignored/source channel",
+                        "chat=" + str((msg.get("forward_from_chat") or msg.get("sender_chat") or {}).get("id")))
                     continue
                 text = (msg.get("text") or "").strip()
                 if text.startswith("/"):
                     handle_command(msg, text)
+                    continue
+                if STOP_ALL[0]:
                     continue
 
                 link = extract_post_link(text)
@@ -1008,7 +1132,13 @@ def run():
                 # While a link batch is running, buffer everything and
                 # release it in source order (see take_ordered_batch).
                 if PENDING_LINK.get("chat"):
+                    if is_seen(seen_key_for(msg)):
+                        _batch_step(PENDING_LINK.get("chat"), 1, skip_word=True)
+                        continue
                     BATCH_BUFFER.append({"msg": msg, "ts": time.time()})
+                    continue
+                if is_seen(seen_key_for(msg)):
+                    log("SKIP_DUPLICATE_EARLY", seen_key_for(msg))
                     continue
 
                 group_id = msg.get("media_group_id")
@@ -1021,7 +1151,14 @@ def run():
 
                 dispatch([msg])
 
-            if BATCH_BUFFER and (PENDING_LINK.get("abort") or BATCH_STOP[0]):
+            if STOP_ALL[0]:
+                dropped = len(BATCH_BUFFER)
+                BATCH_BUFFER.clear()
+                if dropped:
+                    log("STOP_ALL dropped buffered", dropped)
+                if pending:
+                    pending.clear()
+            if BATCH_BUFFER and (PENDING_LINK.get("abort") or BATCH_STOP[0] or STOP_ALL[0]):
                 # /stop: count the buffered posts without posting them.
                 dropped = len(BATCH_BUFFER)
                 del BATCH_BUFFER[:]
