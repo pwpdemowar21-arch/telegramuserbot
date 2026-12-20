@@ -2515,7 +2515,8 @@ async def scan_once(client, state: State, dry_run: bool) -> None:
                 if final_key not in title_keys:
                     title_keys.append(final_key)
                     keys.add(final_key)
-                if (
+                force_final = WATCH_FORCE or (gid in WATCH_FORCE_IDS)
+                if (not force_final) and (
                     any(state.seen(k) for k in title_keys)
                     or any(k in saved_titles for k in title_keys)
                     or any(in_index(target_index, k, item["sigs"]) for k in title_keys)
@@ -2538,7 +2539,8 @@ async def scan_once(client, state: State, dry_run: bool) -> None:
                         break
                 continue
 
-            if await channel_has(client, target_entity, title_keys, item["sigs"]):
+            force_last = WATCH_FORCE or (gid in WATCH_FORCE_IDS)
+            if (not force_last) and await channel_has(client, target_entity, title_keys, item["sigs"]):
                 log(f"   SKIP {gid}: ချန်နယ်မှာ ခုလေးတင် တင်ထားတာ တွေ့တယ်")
                 advance(gid)
                 state.mark(keys)
