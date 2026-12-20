@@ -11,9 +11,10 @@ Publish flow (copied from movie-reposter, which is proven working):
 
 Only forwardable posts are used. The caption title is kept in English (the
 movie file name, HomieTV title or TMDB title), never the localized Burmese
-source caption. Posters are looked up on TMDB by title and year first, then the
-HomieTV movie catalog, and the source post's own photo is only kept as the last
-resort. Synopses are searched on HomieTV first, then TMDB, then the source
+source caption. Posters are searched on the web by title and year (Google,
+with a Bing image-search fallback) instead of TMDB, then the HomieTV movie
+catalog; the source post's own photo is only kept as the last resort. TMDB is
+still consulted for the English title and synopsis, never for the poster. Synopses are searched on HomieTV first, then TMDB, then the source
 caption, and the result is written in Burmese. The video always comes from the
 source post, and ad/trailer/sample clips are never forwarded in place of the movie.
 Video thumbnails are never used as posters. Series are skipped. Every invite
@@ -37,7 +38,7 @@ import re
 import sys
 import time
 from datetime import datetime, timedelta, timezone
-from urllib.parse import parse_qs, quote, quote_plus, urlparse
+from urllib.parse import parse_qs, quote, quote_plus, unquote, urlparse
 
 import requests
 from bs4 import BeautifulSoup
@@ -94,6 +95,8 @@ INVITE_MATCH_MIN = float(os.environ.get("INVITE_MATCH_MIN", "0.68"))
 MAX_INVITE_LINKS = int(os.environ.get("MAX_INVITE_LINKS", "12"))
 INVITE_DEPTH = int(os.environ.get("INVITE_DEPTH", "3"))
 INVITE_NESTED_SCAN_LIMIT = int(os.environ.get("INVITE_NESTED_SCAN_LIMIT", "80"))
+WEB_POSTER_SEARCH = os.environ.get("WEB_POSTER_SEARCH", "1").strip() in ("1", "true", "yes", "on")
+WEB_POSTER_CACHE_SECONDS = float(os.environ.get("WEB_POSTER_CACHE_SECONDS", "1800"))
 TMDB_API_KEY = os.environ.get("TMDB_API_KEY", "").strip()
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
 GROQ_MODEL = os.environ.get("WATCH_GROQ_MODEL", "openai/gpt-oss-120b")
@@ -1689,6 +1692,112 @@ def photo_upload(data: bytes):
     return buf
 
 
+# ---------------------------------------------------------------------------
+# Web poster search (Google first, Bing image search as a working fallback)
+# ---------------------------------------------------------------------------
+
+_WEB_POSTER_CACHE = {}
+_GOOGLE_OU_RE = re.compile(r'"ou":"(https?://[^"\\]+)"')
+_BING_MEDIA_RE = re.compile(r"mediaurl=([^&\s\)\\]+)", re.I)
+_MD_IMG_RE = re.compile(r"!\[[^\]]*\]\((https?://[^)\s]+)\)", re.I)
+_RAW_IMG_RE = re.compile(
+    r"""https?://[^"'\\\s<>\)\,]+?\.(?:jpg|jpeg|png|webp)(?:\?[^"'\\\s<>\)\,]*)?""",
+    re.I,
+)
+_SKIP_IMG_HOSTS = (
+    "gstatic", "googleusercontent", "th.bing.com", "r.bing.com",
+    "bing.com/th", "google.com", "svg", "icon", "logo",
+)
+
+
+def _clean_web_image_url(value: str) -> str:
+    url = str(value or "").strip()
+    url = (url.replace("\\u0026", "&").replace("\\u003d", "=")
+              .replace("\\/", "/").replace("&amp;", "&"))
+    return url.rstrip(".,);\"'")
+
+
+def _web_image_urls(html: str):
+    urls = []
+    # Bing/Jina results carry the original image in mediaurl=
+    for match in _BING_MEDIA_RE.findall(html or ""):
+        urls.append(unquote(match))
+    for match in _GOOGLE_OU_RE.findall(html or ""):
+        urls.append(match)
+    for match in _MD_IMG_RE.findall(html or ""):
+        urls.append(match)
+    for match in _RAW_IMG_RE.findall(html or ""):
+        urls.append(match)
+    out = []
+    for raw in urls:
+        url = _clean_web_image_url(raw)
+        low = url.lower()
+        if not low.startswith("http") or len(url) < 30:
+            continue
+        if any(host in low for host in _SKIP_IMG_HOSTS):
+            continue
+        if url not in out:
+            out.append(url)
+    return out[:14]
+
+
+def _fetch_web_page(url: str) -> str:
+    try:
+        res = requests.get(
+            url, timeout=35,
+            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                                   "AppleWebKit/537.36 (KHTML, like Gecko) "
+                                   "Chrome/122 Safari/537.36"},
+        )
+        return res.text if res.status_code == 200 else ""
+    except Exception:
+        return ""
+
+
+async def web_poster_search(title: str, year: str = ""):
+    """Find a poster by web image search. Returns (url, bytes) or None.
+
+    Google Images is tried first; Google serves a script-only page to servers,
+    so a Bing image search through the Jina reader is used as the fallback that
+    actually returns usable image links. Downloaded bytes are returned so the
+    caller does not fetch the same image twice.
+    """
+    if not WEB_POSTER_SEARCH or not title:
+        return None
+    key = (str(year or ""), match_key(title))
+    cached = _WEB_POSTER_CACHE.get(key)
+    if cached is not None and time.time() - cached["at"] < WEB_POSTER_CACHE_SECONDS:
+        return cached["data"]
+
+    base, found_year = title_and_year(title)
+    use_year = str(year or found_year or "").strip()
+    queries = []
+    if use_year:
+        queries.append(f"{base} {use_year} movie poster")
+    queries.append(f"{base} movie poster")
+
+    data = None
+    for query in queries[:2]:
+        gurl = "https://www.google.com/search?tbm=isch&hl=en&q=" + quote_plus(query)
+        burl = JINA_PREFIX + "https://www.bing.com/images/search?q=" + quote_plus(query)
+        for page_url in (gurl, burl):
+            html = await asyncio.to_thread(_fetch_web_page, page_url)
+            for image_url in _web_image_urls(html):
+                try:
+                    image_data = await asyncio.to_thread(download_image, image_url)
+                except Exception:
+                    continue
+                data = {"url": image_url, "data": image_data, "source": page_url}
+                break
+            if data:
+                break
+        if data:
+            break
+
+    _WEB_POSTER_CACHE[key] = {"at": time.time(), "data": data}
+    return data
+
+
 async def tmdb_lookup(title: str) -> str:
     if not TMDB_API_KEY or not title:
         return ""
@@ -1825,6 +1934,7 @@ async def tmdb_movie(title: str):
             "title": str(row.get("title") or base),
             "image": "https://image.tmdb.org/t/p/w780" + str(row["poster_path"]),
             "synopsis": clean_synopsis(overview, title),
+            "year": row_year,
         }
     except Exception as exc:
         log("TMDB poster lookup skipped: " + safe_err(exc))
@@ -1994,6 +2104,9 @@ async def publish_item(client, bot, item):
             prefer_tmdb_syn=bool(item.get("prefer_tmdb")),
         )
         caption = item["title"]
+        movie_year_value = str(item.get("movie_year") or "").strip()
+        if movie_year_value and not re.search(r"(?<!\d)(?:19|20)\d{2}(?!\d)", caption):
+            caption = caption + " [" + movie_year_value + "]"
         if synopsis:
             caption = caption + "\n" + synopsis[:1500]
             log("ဇာတ်ညွှန်း ရပါတယ်: " + source)
@@ -2004,12 +2117,15 @@ async def publish_item(client, bot, item):
         await retry(lambda: client.send_message(bot, "/newpost"))
         await asyncio.sleep(2)
         if item.get("poster_url"):
-            try:
-                poster_data = await asyncio.to_thread(
-                    download_image, item["poster_url"], item.get("poster_proxy", "")
-                )
-            except Exception as exc:
-                return False, "", "poster image failed: " + safe_err(exc)
+            if item.get("poster_data"):
+                poster_data = item["poster_data"]
+            else:
+                try:
+                    poster_data = await asyncio.to_thread(
+                        download_image, item["poster_url"], item.get("poster_proxy", "")
+                    )
+                except Exception as exc:
+                    return False, "", "poster image failed: " + safe_err(exc)
             await retry(
                 lambda data=poster_data: client.send_file(
                     bot, photo_upload(data), allow_cache=False
@@ -2202,18 +2318,28 @@ async def scan_once(client, state: State, dry_run: bool) -> None:
             if item.get("need_poster"):
                 lookup_title = item.get("homie_title") or item["title"]
                 poster_set = False
-                # 1) TMDB first: poster searched by movie name + year.
+                # 1) Web image search by movie title + year (Google/Bing).
+                # TMDB images are no longer used as posters.
+                web_poster = await web_poster_search(
+                    lookup_title, str(item.get("movie_year") or "")
+                )
+                if web_poster:
+                    item["poster_url"] = web_poster["url"]
+                    item["poster_data"] = web_poster["data"]
+                    item["poster_proxy"] = ""
+                    poster_set = True
+                    log("   Web poster: " + web_poster["url"][:90])
+                # TMDB is still used for the English title and synopsis.
                 tmdb_title = lookup_title
                 if item.get("movie_year"):
                     tmdb_title = lookup_title + " (" + str(item["movie_year"]) + ")"
                 tmdb = await tmdb_movie(tmdb_title)
                 if tmdb:
-                    item["poster_url"] = tmdb["image"]
-                    item["poster_proxy"] = ""
-                    poster_set = True
+                    if not item.get("movie_year") and tmdb.get("year"):
+                        item["movie_year"] = tmdb["year"]
                     if not item.get("synopsis") and tmdb.get("synopsis"):
                         item["synopsis"] = tmdb["synopsis"]
-                    log("   TMDB poster: " + tmdb["title"][:60])
+                    log("   TMDB metadata: " + tmdb["title"][:60])
                 # 2) HomieTV fallback; it also supplies the synopsis for the
                 # Homie-only channels.
                 homie = None
@@ -2228,6 +2354,7 @@ async def scan_once(client, state: State, dry_run: bool) -> None:
                         log("   English title: " + homie_title[:60])
                     if not poster_set and homie.get("image"):
                         item["poster_url"] = homie["image"]
+                        item["poster_data"] = None
                         item["poster_proxy"] = homie.get("proxy_image", "")
                         poster_set = True
                         log("   HomieTV poster: " + homie["title"][:60])
@@ -2238,16 +2365,15 @@ async def scan_once(client, state: State, dry_run: bool) -> None:
                     item["title"] = tmdb["title"]
                     log("   English title: " + tmdb["title"][:60])
                 # 3) Last resort: a clear photo already in the source post.
-                # For TMDB-preferred sources, never fall back to the source
-                # photo (we want a TMDB poster, not the channel's own one).
+                # Prefer a web/Homie poster over the channel's own photo.
                 if not poster_set:
                     if item.get("prefer_tmdb"):
-                        log(f"   SKIP {gid}: TMDB poster မတွေ့ — source ပုံကို မသုံးဘူး")
+                        log(f"   SKIP {gid}: poster မတွေ့ — source ပုံကို မသုံးဘူး")
                         if not dry_run:
                             advance(gid)
                         continue
                     if item.get("poster_id"):
-                        log("   TMDB မရ — source ဓာတ်ပုံကို ပိုစတာအဖြစ် သုံးမယ်")
+                        log("   Web poster မရ — source ဓာတ်ပုံကို ပိုစတာအဖြစ် သုံးမယ်")
                     else:
                         log(f"   SKIP {gid}: ပိုစတာမရှိ — Bot ဆီ မပို့ဘူး")
                         if not dry_run:
