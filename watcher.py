@@ -1676,7 +1676,25 @@ async def homietv_movie(title: str):
             best, best_q, best_score = cand, q, score
             break
     if not best or best_score < 0.58:
-        return None
+        # Catalog miss: find the exact /movie/ page with a site-scoped Google search.
+        base_title = clean_movie_title(title, keep_year=False) or title
+        search_q = f'site:homietv.com/movie "{base_title}"'
+        page = await asyncio.to_thread(_fetch_web_page,
+            "https://www.google.com/search?q=" + quote_plus(search_q))
+        urls = re.findall(r"https?://www\.homietv\.com/movie/[A-Za-z0-9._~:/?#@!$&'()*+,;=%-]+",
+                          page or "")
+        urls = [u.rstrip(".,);\"'") for u in urls if "/movie/" in u]
+        if not urls:
+            page = await asyncio.to_thread(_fetch_web_page,
+                JINA_PREFIX + "https://www.google.com/search?q=" + quote_plus(search_q))
+            urls = re.findall(r"https?://www\.homietv\.com/movie/[A-Za-z0-9._~:/?#@!$&'()*+,;=%-]+",
+                              page or "")
+            urls = [u.rstrip(".,);\"'") for u in urls if "/movie/" in u]
+        if not urls:
+            return None
+        best = {"title": base_title, "url": urls[0], "image": "", "proxy_image": ""}
+        best_q = base_title
+        best_score = 0.8
     cached = _HOMIE_DETAILS.get(best["url"])
     if cached is not None and time.time() - cached["at"] < HOMIE_CACHE_SECONDS:
         return cached["data"]
@@ -1847,8 +1865,8 @@ def _fetch_web_page(url: str) -> str:
 
 
 TRUSTED_POSTER_HOSTS = (
-    "reddit.com", "i.redd.it", "imdb.com", "m.media-amazon.com",
-    "themoviedb.org", "wikipedia.org", "filmibeat.com", "bollywoodhungama.com",
+    "imdb.com", "m.media-amazon.com", "letterboxd.com",
+    "reddit.com", "i.redd.it", "themoviedb.org", "wikipedia.org",
 )
 
 
@@ -1903,9 +1921,9 @@ async def web_poster_search(title: str, year: str = ""):
             continue
         y = (name + " " + use_year).strip() if use_year else name
         queries.extend((
-            y + " movie poster",
+            "site:imdb.com/title " + y + " poster",
+            "site:letterboxd.com/film " + y + " poster",
             "site:reddit.com " + y + " poster",
-            y + " movie imdb poster",
         ))
 
     data = None
