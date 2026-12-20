@@ -1846,6 +1846,25 @@ def _fetch_web_page(url: str) -> str:
         return ""
 
 
+TRUSTED_POSTER_HOSTS = (
+    "reddit.com", "i.redd.it", "imdb.com", "m.media-amazon.com",
+    "themoviedb.org", "wikipedia.org", "filmibeat.com", "bollywoodhungama.com",
+)
+
+
+def poster_relevant(image_url: str, title: str) -> bool:
+    """Reject generic web images; keep movie-site images or title-matched URLs."""
+    low = str(image_url or "").lower()
+    if any(host in low for host in TRUSTED_POSTER_HOSTS):
+        return True
+    stop = {"the", "movie", "film", "poster", "full", "hd", "watch", "download"}
+    words = [
+        w for w in re.findall(r"[a-z0-9]{3,}", str(title or "").lower())
+        if w not in stop
+    ]
+    return bool(words) and all(w in low for w in words)
+
+
 def valid_poster_bytes(data: bytes) -> bool:
     """Reject tiny/landscape junk; movie posters are portrait and reasonably large."""
     if not data or len(data) < 10000:
@@ -1900,6 +1919,8 @@ async def web_poster_search(title: str, year: str = ""):
                 try:
                     image_data = await asyncio.to_thread(download_image, image_url)
                 except Exception:
+                    continue
+                if not poster_relevant(image_url, simple):
                     continue
                 if not valid_poster_bytes(image_data):
                     continue
