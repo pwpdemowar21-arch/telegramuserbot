@@ -72,6 +72,10 @@ STATE_FILE = os.environ.get(
 LOG_FILE = os.path.join(HERE, "movie_watch_forwarder.log")
 
 SCAN_LIMIT = int(os.environ.get("SCAN_LIMIT", "400"))
+WATCH_FORCE = os.environ.get("WATCH_FORCE", "").strip().lower() in ("1", "true", "yes", "on")
+WATCH_FORCE_IDS = {
+    int(x) for x in re.findall(r"\d+", os.environ.get("WATCH_FORCE_IDS", ""))
+}
 try:
     SCAN_AFTER = datetime.strptime(
         os.environ.get("SCAN_AFTER", "2026-11-29"), "%Y-%m-%d"
@@ -297,10 +301,70 @@ def match_key(text: str) -> str:
     return re.sub(r"\s+", "", title_core(text))
 
 
+RELEASE_TAG_RE = re.compile(
+    r"\b(?:480p|720p|1080p|2160p|4k|webrip|web[\s.\-]?dl|bluray|b[dr]rip|hdrip|hdtc|dvdrip|cam|ts|hc|"
+    r"x264|x265|h\.?264|h\.?265|hevc|av1|aac|ddp?\d(?:\.\d)?|dts|truehd|atmos|"
+    r"amzn|nf|snxt|yts|mx|homie|dudu|dtr|edit|remux|multi|dual(?:\s*audio)?|"
+    r"esub(?:s)?|m(?:sub)?s?|hc[-\s]?esub|10bit|8bit|repack|proper|extended|uncut)\b",
+    re.I,
+)
+
+
+def clean_movie_title(text: str, keep_year: bool = True) -> str:
+    """Return a short title like 'Black Gold 2026' from noisy file names/captions."""
+    value = str(text or "").strip()
+    if not value:
+        return ""
+    value = re.sub(r"https?://\S+", " ", value)
+    value = re.sub(r"(?i)\b(?:download|watch|movie|film|full|hd|print|telegram|join|channel)\b", " ", value)
+    value = value.replace("_", " ").replace(".", " ").replace("|", " ").replace("/", " ")
+    value = re.sub(r"[\[\](){}]+", " ", value)
+    parts0 = re.split(r"\s+(?=(?:19|20)\d{2}\b)", value, maxsplit=1)
+    if len(parts0) == 2:
+        head, tail = parts0[0], parts0[1]
+        ym = re.search(r"\b((?:19|20)\d{2})\b", tail)
+        value = (head + (" " + ym.group(1) if (keep_year and ym) else "")).strip()
+    else:
+        value = parts0[0]
+    parts = []
+    for tok in value.split():
+        low = tok.strip("-_: ")
+        if not low:
+            continue
+        if re.fullmatch(r"(?:19|20)\d{2}", low):
+            parts.append(low)
+            continue
+        if RELEASE_TAG_RE.fullmatch(low) or RELEASE_TAG_RE.search(low):
+            continue
+        if re.fullmatch(r"[A-Za-z]{1,2}\d+[A-Za-z0-9\-]*", low) and len(low) > 3:
+            continue
+        if re.fullmatch(r"\d+(?:p|mb|gb)?", low, re.I):
+            continue
+        if re.search(r"[A-Za-z0-9\u1000-\u109f]", low):
+            low = re.sub(r"^[^\w\u1000-\u109f]+|[^\w\u1000-\u109f]+$", "", low, flags=re.UNICODE)
+            if low:
+                parts.append(low)
+    cleaned = " ".join(parts).strip(" -_:")
+    cleaned = re.sub(r"\s+", " ", cleaned)
+    if not re.sub(r"\b(?:19|20)\d{2}\b", "", cleaned).strip():
+        cleaned = re.sub(r"[._]+", " ", str(text or "")).strip()
+        cleaned = re.sub(r"\s+", " ", cleaned)[:120]
+    if len(cleaned) > 90:
+        m = re.search(r"^(.+?\b(?:19|20)\d{2}\b)", cleaned)
+        if m:
+            cleaned = m.group(1).strip()
+        else:
+            cleaned = " ".join(cleaned.split()[:6])
+    if not keep_year:
+        cleaned = re.sub(r"\s*\b(?:19|20)\d{2}\b\s*", " ", cleaned).strip()
+        cleaned = re.sub(r"\s+", " ", cleaned)
+    return cleaned
+
+
 def homie_display_title(text: str) -> str:
-    """Clean catalogue title for posting: drop year and genre metadata."""
-    cleaned = re.sub(r"\s*\b(?:19|20)\d{2}\b.*$", "", text or "").strip()
-    return cleaned or (text or "").strip()
+    """Turn a HomieTV catalog title into a clean English movie title."""
+    cleaned = clean_movie_title(text, keep_year=True)
+    return cleaned or " ".join((text or "").split())
 
 
 def similar(a: str, b: str) -> bool:
@@ -1261,16 +1325,15 @@ async def build_item(client, label: str, source_entity, group):
         return None, "ကြော်ငြာ/ဂိမ်း post — မပို့ဘူး"
 
     file_display = movie_file_title(post_messages) or movie_file_title(group)
-    if has_burmese(display) and is_english_title(file_display):
-        # Source captions often carry a localized Burmese title. The video
-        # file name is the reliable English/canonical title, so use it for
-        # the caption sent to the publishing bot.
-        display = file_display
-        title_key = match_key(display) or title_key
+    if file_display:
+        cleaned_file = clean_movie_title(file_display, keep_year=True)
+        if cleaned_file and (has_burmese(display) or RELEASE_TAG_RE.search(display or "") or len(display or "") > len(cleaned_file) + 8 or not is_english_title(display)):
+            display = cleaned_file
+            title_key = match_key(display) or title_key
     if needs_homie(label) and file_display:
         # Deep caption (the movie file name) is the reliable English title:
         # mwmain posts use localized captions, which do not match HomieTV.
-        display = file_display
+        display = clean_movie_title(file_display, keep_year=True) or file_display
         title_key = match_key(display) or match_key(caption)
         if not title_key:
             return None, "no title"
@@ -1330,7 +1393,7 @@ async def build_item(client, label: str, source_entity, group):
         "synopsis": synopsis,
         "title_key": title_key,
         "alias_keys": alias_keys,
-        "homie_title": file_display or display,
+        "homie_title": clean_movie_title(file_display or display, keep_year=True) or (file_display or display),
         "movie_year": movie_year(post_messages) or movie_year(group),
         "watch_link": telegram_link(source_entity, watch_id),
         "post_link": telegram_link(post_entity, post_id),
@@ -1575,14 +1638,45 @@ def homie_score(title: str, candidate: str) -> float:
     return difflib.SequenceMatcher(None, want, got).ratio()
 
 
+def _homietv_queries(title: str):
+    out = []
+    for value in (
+        str(title or "").strip(),
+        clean_movie_title(title, keep_year=False),
+        clean_movie_title(title, keep_year=True),
+        title_and_year(title)[0],
+    ):
+        value = " ".join(str(value or "").split()).strip(" -_:")
+        if not value:
+            continue
+        # also try first 1-3 words for long noisy titles
+        words = [w for w in value.split() if w]
+        short = " ".join(words[:3]) if len(words) > 3 else value
+        for v in (value, short):
+            v = v.strip()
+            if v and v.lower() not in {x.lower() for x in out}:
+                out.append(v)
+    return out[:5]
+
+
 async def homietv_movie(title: str):
     if not title:
         return None
     items = await homietv_catalog()
     if not items:
         return None
-    best = max(items, key=lambda item: homie_score(title, item["title"]))
-    if homie_score(title, best["title"]) < 0.62:
+    best = None
+    best_q = title
+    best_score = 0.0
+    for q in _homietv_queries(title):
+        cand = max(items, key=lambda item: homie_score(q, item["title"]))
+        score = homie_score(q, cand["title"])
+        if score > best_score:
+            best, best_q, best_score = cand, q, score
+        if score >= 0.72:
+            best, best_q, best_score = cand, q, score
+            break
+    if not best or best_score < 0.58:
         return None
     cached = _HOMIE_DETAILS.get(best["url"])
     if cached is not None and time.time() - cached["at"] < HOMIE_CACHE_SECONDS:
@@ -1591,10 +1685,8 @@ async def homietv_movie(title: str):
     if not text:
         return None
     start = text.find("### Synopsis")
-    if start < 0:
-        return None
-    end = text.find("### Download Links", start)
-    block = text[start + len("### Synopsis"): end if end > start else None]
+    end = text.find("### Download Links", start) if start >= 0 else -1
+    block = text[start + len("### Synopsis"): end if (start >= 0 and end > start) else None] if start >= 0 else ""
     skip = (
         "file size", "quality", "format", "duration", "genre",
         "subtitle", "download links", "published time", "url source",
@@ -1608,10 +1700,10 @@ async def homietv_movie(title: str):
             continue
         if any(marker in low for marker in skip):
             continue
-        if homie_score(title, line) >= 0.90:
+        if homie_score(best_q, line) >= 0.90:
             continue
         lines.append(line)
-    synopsis = clean_synopsis("\n".join(lines), title)
+    synopsis = clean_synopsis("\n".join(lines), best_q)
     if len(synopsis) < 40:
         synopsis = ""
     if not synopsis and not best["image"]:
@@ -1622,6 +1714,7 @@ async def homietv_movie(title: str):
         "image": best["image"],
         "proxy_image": best["proxy_image"],
         "synopsis": synopsis,
+        "score": best_score,
     }
     _HOMIE_DETAILS[best["url"]] = {"at": time.time(), "data": data}
     return data
@@ -1771,10 +1864,16 @@ async def web_poster_search(title: str, year: str = ""):
 
     base, found_year = title_and_year(title)
     use_year = str(year or found_year or "").strip()
+    simple = clean_movie_title(title, keep_year=False) or base
+    very_simple = " ".join(simple.split()[:3]).strip() or simple
     queries = []
     if use_year:
-        queries.append(f"{base} {use_year} movie poster")
-    queries.append(f"{base} movie poster")
+        queries.append(f"{simple} {use_year} movie poster")
+    queries.append(f"{simple} movie poster")
+    if very_simple.lower() != simple.lower():
+        if use_year:
+            queries.append(f"{very_simple} {use_year} movie poster")
+        queries.append(f"{very_simple} movie poster")
 
     data = None
     for query in queries[:2]:
@@ -2103,7 +2202,7 @@ async def publish_item(client, bot, item):
             client, item["title"], item.get("synopsis", ""),
             prefer_tmdb_syn=bool(item.get("prefer_tmdb")),
         )
-        caption = item["title"]
+        caption = clean_movie_title(item.get("title", ""), keep_year=True) or item["title"]
         movie_year_value = str(item.get("movie_year") or "").strip()
         if movie_year_value and not re.search(r"(?<!\d)(?:19|20)\d{2}(?!\d)", caption):
             caption = caption + " [" + movie_year_value + "]"
@@ -2117,20 +2216,28 @@ async def publish_item(client, bot, item):
         await retry(lambda: client.send_message(bot, "/newpost"))
         await asyncio.sleep(2)
         if item.get("poster_url"):
-            if item.get("poster_data"):
-                poster_data = item["poster_data"]
-            else:
+            poster_data = item.get("poster_data")
+            if not poster_data:
                 try:
                     poster_data = await asyncio.to_thread(
                         download_image, item["poster_url"], item.get("poster_proxy", "")
                     )
                 except Exception as exc:
-                    return False, "", "poster image failed: " + safe_err(exc)
-            await retry(
-                lambda data=poster_data: client.send_file(
-                    bot, photo_upload(data), allow_cache=False
+                    poster_data = None
+                    log("poster download failed: " + safe_err(exc))
+            if poster_data and len(poster_data) > 10000:
+                await retry(
+                    lambda data=poster_data: client.send_file(
+                        bot, photo_upload(data), allow_cache=False
+                    )
                 )
-            )
+            elif item.get("poster_id"):
+                await retry(
+                    lambda: client.forward_messages(bot, [item["poster_id"]],
+                                                    from_peer=poster_entity)
+                )
+            else:
+                return False, "", "no valid poster image"
         else:
             if not item.get("poster_id"):
                 return False, "", "no poster photo"
@@ -2253,7 +2360,8 @@ async def scan_once(client, state: State, dry_run: bool) -> None:
                 (m.message for m in group if getattr(m, "message", "")), ""
             )
             quick_key = match_key(caption_title(quick_cap))
-            if quick_key and (
+            force_this_quick = WATCH_FORCE or (gid in WATCH_FORCE_IDS)
+            if quick_key and (not force_this_quick) and (
                 state.seen(quick_key)
                 or quick_key in saved_titles
                 or quick_key in target_index[0]
@@ -2288,27 +2396,30 @@ async def scan_once(client, state: State, dry_run: bool) -> None:
                     stalled = True
                 continue
 
-            if any(state.seen(k) for k in title_keys) or any(state.seen(s) for s in item["sigs"]):
+            force_this = WATCH_FORCE or (gid in WATCH_FORCE_IDS)
+            if force_this:
+                log(f"   FORCE REDO {gid}")
+            if (not force_this) and (any(state.seen(k) for k in title_keys) or any(state.seen(s) for s in item["sigs"])):
                 log(f"   SKIP {gid}: local state မှာ ပြီးပြီး")
                 if not dry_run:
                     advance(gid)
                     state.mark(keys)
                 continue
 
-            if any(k in saved_titles for k in title_keys):
+            if (not force_this) and any(k in saved_titles for k in title_keys):
                 log(f"   SKIP {gid}: Saved Messages မှာ ပို့ပြီးသား")
                 if not dry_run:
                     advance(gid)
                     state.mark(keys)
                 continue
 
-            if any(in_index(target_index, k, item["sigs"]) for k in title_keys):
+            if (not force_this) and any(in_index(target_index, k, item["sigs"]) for k in title_keys):
                 log(f"   SKIP {gid}: ချန်နယ်မှာ တင်ထားပီးသား")
                 if not dry_run:
                     advance(gid)
                     state.mark(keys)
                 continue
-            if any(in_index(dm_index, k, item["sigs"]) for k in title_keys):
+            if (not force_this) and any(in_index(dm_index, k, item["sigs"]) for k in title_keys):
                 log(f"   SKIP {gid}: bot DM မှာ ပို့ပြီးသား")
                 if not dry_run:
                     advance(gid)
@@ -2317,55 +2428,60 @@ async def scan_once(client, state: State, dry_run: bool) -> None:
 
             if item.get("need_poster"):
                 lookup_title = item.get("homie_title") or item["title"]
+                lookup_title = clean_movie_title(lookup_title, keep_year=True) or lookup_title
                 poster_set = False
-                # 1) Web image search by movie title + year (Google/Bing).
-                # TMDB images are no longer used as posters.
-                web_poster = await web_poster_search(
-                    lookup_title, str(item.get("movie_year") or "")
-                )
-                if web_poster:
-                    item["poster_url"] = web_poster["url"]
-                    item["poster_data"] = web_poster["data"]
-                    item["poster_proxy"] = ""
-                    poster_set = True
-                    log("   Web poster: " + web_poster["url"][:90])
-                # TMDB is still used for the English title and synopsis.
+                # 1) HomieTV poster first (movie page poster), when found.
+                homie = await homietv_movie(lookup_title)
+                tmdb = None
+                if homie:
+                    homie_title = clean_movie_title(homie.get("title",""), keep_year=True) or homie_display_title(homie.get("title",""))
+                    if (item.get("need_homie") or has_burmese(item["title"])) and is_english_title(homie_title):
+                        item["title"] = homie_title
+                        log("   English title: " + homie_title[:60])
+                    if homie.get("image"):
+                        item["poster_url"] = homie["image"]
+                        item["poster_data"] = None
+                        item["poster_proxy"] = homie.get("proxy_image", "")
+                        poster_set = True
+                        log("   HomieTV poster: " + homie["title"][:60])
+                    if homie.get("synopsis"):
+                        item["synopsis"] = homie["synopsis"]
+                        log("   HomieTV synopsis: " + homie["title"][:60])
+                # 2) Web image search by movie title + year (Google/Bing fallback).
+                if not poster_set:
+                    web_poster = await web_poster_search(
+                        clean_movie_title(lookup_title, keep_year=True) or lookup_title,
+                        str(item.get("movie_year") or "")
+                    )
+                    if web_poster and web_poster.get("data"):
+                        item["poster_url"] = web_poster["url"]
+                        item["poster_data"] = web_poster["data"]
+                        item["poster_proxy"] = ""
+                        poster_set = True
+                        log("   Web poster: " + web_poster["url"][:90])
+                # TMDB is still used for English title/year/synopsis, never for poster.
                 tmdb_title = lookup_title
                 if item.get("movie_year"):
                     tmdb_title = lookup_title + " (" + str(item["movie_year"]) + ")"
                 tmdb = await tmdb_movie(tmdb_title)
                 if tmdb:
                     if not item.get("movie_year") and tmdb.get("year"):
-                        item["movie_year"] = tmdb["year"]
+                        item["movie_year"] = str(tmdb["year"])
                     if not item.get("synopsis") and tmdb.get("synopsis"):
                         item["synopsis"] = tmdb["synopsis"]
                     log("   TMDB metadata: " + tmdb["title"][:60])
-                # 2) HomieTV fallback; it also supplies the synopsis for the
-                # Homie-only channels.
-                homie = None
-                if (item.get("need_homie") or not poster_set
-                        or has_burmese(item["title"])):
-                    homie = await homietv_movie(lookup_title)
-                if homie:
-                    homie_title = homie_display_title(homie["title"])
-                    if (item.get("need_homie")
-                            or has_burmese(item["title"])) and is_english_title(homie_title):
-                        item["title"] = homie_title
-                        log("   English title: " + homie_title[:60])
-                    if not poster_set and homie.get("image"):
-                        item["poster_url"] = homie["image"]
-                        item["poster_data"] = None
-                        item["poster_proxy"] = homie.get("proxy_image", "")
-                        poster_set = True
-                        log("   HomieTV poster: " + homie["title"][:60])
-                    if item.get("need_homie") and homie.get("synopsis"):
-                        item["synopsis"] = homie["synopsis"]
                 if (has_burmese(item["title"]) and tmdb
                         and is_english_title(tmdb.get("title", ""))):
                     item["title"] = tmdb["title"]
                     log("   English title: " + tmdb["title"][:60])
+                # Clean noisy release filename from caption title.
+                cleaned_title = clean_movie_title(item.get("title", ""), keep_year=True)
+                if cleaned_title and (not is_english_title(item.get("title", "")) or len(cleaned_title) <= len(str(item.get("title", "")))):
+                    # keep TMDB/Homie english title when it's already clean
+                    if has_burmese(item.get("title", "")) or RELEASE_TAG_RE.search(item.get("title", "")) or len(str(item.get("title", ""))) > len(cleaned_title) + 8:
+                        item["title"] = cleaned_title
                 # 3) Last resort: a clear photo already in the source post.
-                # Prefer a web/Homie poster over the channel's own photo.
+                # Prefer a Homie/web poster over the channel's own photo.
                 if not poster_set:
                     if item.get("prefer_tmdb"):
                         log(f"   SKIP {gid}: poster မတွေ့ — source ပုံကို မသုံးဘူး")
@@ -2373,7 +2489,7 @@ async def scan_once(client, state: State, dry_run: bool) -> None:
                             advance(gid)
                         continue
                     if item.get("poster_id"):
-                        log("   Web poster မရ — source ဓာတ်ပုံကို ပိုစတာအဖြစ် သုံးမယ်")
+                        log("   Web/Homie poster မရ — source ဓာတ်ပုံကို ပိုစတာအဖြစ် သုံးမယ်")
                     else:
                         log(f"   SKIP {gid}: ပိုစတာမရှိ — Bot ဆီ မပို့ဘူး")
                         if not dry_run:
