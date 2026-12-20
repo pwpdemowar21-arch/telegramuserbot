@@ -1364,9 +1364,9 @@ async def build_item(client, label: str, source_entity, group):
             alias_keys.append(key_value)
     tmdb_pref = prefer_tmdb(label)
     if source_is_homie or tmdb_pref:
-        # mwmain/bcm posts: the scan fills poster_url from TMDB, then HomieTV.
-        # TMDB-preferred sources (e.g. LCMC4U) also skip the source photo and
-        # take the poster from TMDB. The source photo stays only as last resort.
+        # mwmain/bcm posts: the scan fills poster_url from web search, then
+        # TMDB as fallback. HomieTV is used for synopsis only (never images).
+        # The source photo stays only as last resort.
         poster = best_photo(post_messages) or best_photo(group)
         if poster is not None:
             poster_entity = post_entity if best_photo(post_messages) else source_entity
@@ -1381,8 +1381,7 @@ async def build_item(client, label: str, source_entity, group):
             poster = best_photo(group)
             poster_entity = source_entity
         if poster is None:
-            # No usable source photo (common for invite-only posts): allow the
-            # same TMDB -> HomieTV poster fallback used by mwmain/bcm.
+            # No usable source photo: allow the web -> TMDB poster fallback.
             poster_id = 0
         else:
             poster_id = poster.id
@@ -1867,24 +1866,29 @@ async def web_poster_search(title: str, year: str = ""):
     simple = clean_movie_title(title, keep_year=False) or base
     very_simple = " ".join(simple.split()[:3]).strip() or simple
     queries = []
-    if use_year:
-        queries.append(f"{simple} {use_year} movie poster")
-    queries.append(f"{simple} movie poster")
-    if very_simple.lower() != simple.lower():
-        if use_year:
-            queries.append(f"{very_simple} {use_year} movie poster")
-        queries.append(f"{very_simple} movie poster")
+    for name in dict.fromkeys((simple, very_simple)):
+        if not name:
+            continue
+        y = (name + " " + use_year).strip() if use_year else name
+        queries.extend((
+            y + " movie poster",
+            "site:reddit.com " + y + " poster",
+            y + " movie imdb poster",
+        ))
 
     data = None
-    for query in queries[:2]:
+    for query in queries[:8]:
         gurl = "https://www.google.com/search?tbm=isch&hl=en&q=" + quote_plus(query)
         burl = JINA_PREFIX + "https://www.bing.com/images/search?q=" + quote_plus(query)
-        for page_url in (gurl, burl):
+        rurl = JINA_PREFIX + "https://www.reddit.com/search/?q=" + quote_plus(query)
+        for page_url in (gurl, rurl, burl):
             html = await asyncio.to_thread(_fetch_web_page, page_url)
             for image_url in _web_image_urls(html):
                 try:
                     image_data = await asyncio.to_thread(download_image, image_url)
                 except Exception:
+                    continue
+                if not image_data or len(image_data) < 10000:
                     continue
                 data = {"url": image_url, "data": image_data, "source": page_url}
                 break
@@ -2438,12 +2442,8 @@ async def scan_once(client, state: State, dry_run: bool) -> None:
                     if (item.get("need_homie") or has_burmese(item["title"])) and is_english_title(homie_title):
                         item["title"] = homie_title
                         log("   English title: " + homie_title[:60])
-                    if homie.get("image"):
-                        item["poster_url"] = homie["image"]
-                        item["poster_data"] = None
-                        item["poster_proxy"] = homie.get("proxy_image", "")
-                        poster_set = True
-                        log("   HomieTV poster: " + homie["title"][:60])
+                    # HomieTV images are never used (copyright complaint).
+                    # Only its synopsis is consulted.
                     if homie.get("synopsis"):
                         item["synopsis"] = homie["synopsis"]
                         log("   HomieTV synopsis: " + homie["title"][:60])
@@ -2470,6 +2470,20 @@ async def scan_once(client, state: State, dry_run: bool) -> None:
                     if not item.get("synopsis") and tmdb.get("synopsis"):
                         item["synopsis"] = tmdb["synopsis"]
                     log("   TMDB metadata: " + tmdb["title"][:60])
+                    if not poster_set and tmdb.get("image"):
+                        try:
+                            tmdb_data = await asyncio.to_thread(
+                                download_image, tmdb["image"]
+                            )
+                        except Exception as exc:
+                            tmdb_data = None
+                            log("TMDB poster download failed: " + safe_err(exc))
+                        if tmdb_data and len(tmdb_data) > 10000:
+                            item["poster_url"] = tmdb["image"]
+                            item["poster_data"] = tmdb_data
+                            item["poster_proxy"] = ""
+                            poster_set = True
+                            log("   TMDB poster fallback: " + tmdb["title"][:60])
                 if (has_burmese(item["title"]) and tmdb
                         and is_english_title(tmdb.get("title", ""))):
                     item["title"] = tmdb["title"]
