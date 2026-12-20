@@ -1846,6 +1846,19 @@ def _fetch_web_page(url: str) -> str:
         return ""
 
 
+def valid_poster_bytes(data: bytes) -> bool:
+    """Reject tiny/landscape junk; movie posters are portrait and reasonably large."""
+    if not data or len(data) < 10000:
+        return False
+    try:
+        from PIL import Image
+        with Image.open(io.BytesIO(data)) as im:
+            w, h = im.size
+        return w >= 180 and h >= 300 and h >= w * 1.15
+    except Exception:
+        return True
+
+
 async def web_poster_search(title: str, year: str = ""):
     """Find a poster by web image search. Returns (url, bytes) or None.
 
@@ -1888,7 +1901,7 @@ async def web_poster_search(title: str, year: str = ""):
                     image_data = await asyncio.to_thread(download_image, image_url)
                 except Exception:
                     continue
-                if not image_data or len(image_data) < 10000:
+                if not valid_poster_bytes(image_data):
                     continue
                 data = {"url": image_url, "data": image_data, "source": page_url}
                 break
@@ -2229,7 +2242,7 @@ async def publish_item(client, bot, item):
                 except Exception as exc:
                     poster_data = None
                     log("poster download failed: " + safe_err(exc))
-            if poster_data and len(poster_data) > 10000:
+            if poster_data and valid_poster_bytes(poster_data):
                 await retry(
                     lambda data=poster_data: client.send_file(
                         bot, photo_upload(data), allow_cache=False
