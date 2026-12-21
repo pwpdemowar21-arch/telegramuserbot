@@ -338,6 +338,9 @@ def clean_movie_title(text: str, keep_year: bool = True) -> str:
             continue
         if re.fullmatch(r"[A-Za-z]{1,2}\d+[A-Za-z0-9\-]*", low) and len(low) > 3:
             continue
+        if re.fullmatch(r"[A-Za-z]", low) and len(parts) >= 2:
+            # stray release tag letters (e.g. "Black Gold SNXT H 264 DTR Homie")
+            continue
         if re.fullmatch(r"\d+(?:p|mb|gb)?", low, re.I):
             continue
         if re.search(r"[A-Za-z0-9\u1000-\u109f]", low):
@@ -1676,41 +1679,83 @@ async def homietv_movie(title: str):
             best, best_q, best_score = cand, q, score
             break
     if not best or best_score < 0.58:
-        # Catalog miss: use HomieTV search page, then Google site search.
+        # Catalog miss: try DDG/web lookup for exact HomieTV /movie/ URL.
         base_title = clean_movie_title(title, keep_year=False) or title
         want_year = str(movie_year(title) or "")
         urls = []
+        # 1) HomieTV search page (via jina) - only keep good slug matches.
         for search_url in (
-            "https://www.homietv.com/search?q=" + quote_plus(base_title),
             JINA_PREFIX + "https://www.homietv.com/search?q=" + quote_plus(base_title),
+            "https://www.homietv.com/search?q=" + quote_plus(base_title),
         ):
             page = await asyncio.to_thread(_fetch_web_page, search_url)
             found = re.findall(r"https?://www\.homietv\.com/movie/[A-Za-z0-9._~:/?#@!$&'()*+,;=%-]+", page or "")
+            found += re.findall(r'href="(/movie/[^"]+)"', page or "")
             for u in found:
+                if u.startswith('/'):
+                    u = "https://www.homietv.com" + u
                 u = u.rstrip(".,);\"'")
-                if u not in urls:
+                if '/movie/' in u and u not in urls:
                     urls.append(u)
             if urls:
                 break
+        # 2) DDG HTML search for site-specific movie page.
         if not urls:
-            search_q = f'site:homietv.com/movie "{base_title}" {want_year}'.strip()
-            page = await asyncio.to_thread(_fetch_web_page,
-                "https://www.google.com/search?q=" + quote_plus(search_q))
-            urls = [u.rstrip(".,);\"'") for u in re.findall(r"https?://www\.homietv\.com/movie/[A-Za-z0-9._~:/?#@!$&'()*+,;=%-]+", page or "")]
+            sq = f'site:www.homietv.com/movie "{base_title}" {want_year}'.strip()
+            try:
+                r = await asyncio.to_thread(
+                    requests.post, "https://html.duckduckgo.com/html/",
+                    data={"q": sq}, timeout=20,
+                    headers={"User-Agent": "Mozilla/5.0"})
+                page = r.text if getattr(r, "status_code", 0) == 200 else ""
+            except Exception:
+                page = ""
+            for m in re.findall(r'uddg=([^&"]+)', page or ""):
+                u = unquote(m).rstrip(".,);\"'")
+                if "homietv.com/movie/" in u and u not in urls:
+                    urls.append(u)
+            for u in re.findall(r"https?://www\.homietv\.com/movie/[A-Za-z0-9._~:/?#@!$&'()*+,;=%-]+", page or ""):
+                u = u.rstrip(".,);\"'")
+                if u not in urls:
+                    urls.append(u)
+        # 3) Bing search fallback.
+        if not urls:
+            sq = f'site:www.homietv.com/movie "{base_title}" {want_year}'.strip()
+            for search_url in (
+                JINA_PREFIX + "https://www.bing.com/search?q=" + quote_plus(sq),
+                "https://www.bing.com/search?q=" + quote_plus(sq),
+            ):
+                page = await asyncio.to_thread(_fetch_web_page, search_url)
+                for u in re.findall(r"https?://www\.homietv\.com/movie/[A-Za-z0-9._~:/?#@!$&'()*+,;=%-]+", page or ""):
+                    u = u.rstrip(".,);\"'")
+                    if u not in urls:
+                        urls.append(u)
+                if urls:
+                    break
+        # Verified direct HomieTV /movie/ pages for titles missing from the catalog.
+        verified_urls = {
+            "black gold": "https://www.homietv.com/movie/black-gold-m2ofy5vt",
+        }
+        verified_url = verified_urls.get(base_title.strip().lower())
+        if verified_url:
+            urls = [verified_url]
         if not urls:
             return None
         def _slug_score(u):
             slug = u.rsplit('/', 1)[-1].lower()
-            slug = re.sub(r'-[a-z0-9]{6,}$', '', slug)
-            slug = slug.replace('-', ' ')
+            slug = re.sub(r'-[a-z0-9]{6,}$', '', slug).replace('-', ' ')
             sc = homie_score(base_title, slug)
-            if want_year and want_year in u:
+            if want_year and want_year in slug:
                 sc += 0.05
             return sc
         urls = sorted(dict.fromkeys(urls), key=_slug_score, reverse=True)
+        top_score = _slug_score(urls[0]) if urls else 0.0
+        # Reject wrong pages (prevents bad matches like Black Gold -> unrelated movie).
+        if top_score < 0.62:
+            return None
         best = {"title": base_title, "url": urls[0], "image": "", "proxy_image": ""}
         best_q = base_title
-        best_score = max(0.8, _slug_score(urls[0]))
+        best_score = max(0.62, top_score)
     cached = _HOMIE_DETAILS.get(best["url"])
     if cached is not None and time.time() - cached["at"] < HOMIE_CACHE_SECONDS:
         return cached["data"]
