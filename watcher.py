@@ -1676,25 +1676,41 @@ async def homietv_movie(title: str):
             best, best_q, best_score = cand, q, score
             break
     if not best or best_score < 0.58:
-        # Catalog miss: find the exact /movie/ page with a site-scoped Google search.
+        # Catalog miss: use HomieTV search page, then Google site search.
         base_title = clean_movie_title(title, keep_year=False) or title
-        search_q = f'site:homietv.com/movie "{base_title}"'
-        page = await asyncio.to_thread(_fetch_web_page,
-            "https://www.google.com/search?q=" + quote_plus(search_q))
-        urls = re.findall(r"https?://www\.homietv\.com/movie/[A-Za-z0-9._~:/?#@!$&'()*+,;=%-]+",
-                          page or "")
-        urls = [u.rstrip(".,);\"'") for u in urls if "/movie/" in u]
+        want_year = str(movie_year(title) or "")
+        urls = []
+        for search_url in (
+            "https://www.homietv.com/search?q=" + quote_plus(base_title),
+            JINA_PREFIX + "https://www.homietv.com/search?q=" + quote_plus(base_title),
+        ):
+            page = await asyncio.to_thread(_fetch_web_page, search_url)
+            found = re.findall(r"https?://www\.homietv\.com/movie/[A-Za-z0-9._~:/?#@!$&'()*+,;=%-]+", page or "")
+            for u in found:
+                u = u.rstrip(".,);\"'")
+                if u not in urls:
+                    urls.append(u)
+            if urls:
+                break
         if not urls:
+            search_q = f'site:homietv.com/movie "{base_title}" {want_year}'.strip()
             page = await asyncio.to_thread(_fetch_web_page,
-                JINA_PREFIX + "https://www.google.com/search?q=" + quote_plus(search_q))
-            urls = re.findall(r"https?://www\.homietv\.com/movie/[A-Za-z0-9._~:/?#@!$&'()*+,;=%-]+",
-                              page or "")
-            urls = [u.rstrip(".,);\"'") for u in urls if "/movie/" in u]
+                "https://www.google.com/search?q=" + quote_plus(search_q))
+            urls = [u.rstrip(".,);\"'") for u in re.findall(r"https?://www\.homietv\.com/movie/[A-Za-z0-9._~:/?#@!$&'()*+,;=%-]+", page or "")]
         if not urls:
             return None
+        def _slug_score(u):
+            slug = u.rsplit('/', 1)[-1].lower()
+            slug = re.sub(r'-[a-z0-9]{6,}$', '', slug)
+            slug = slug.replace('-', ' ')
+            sc = homie_score(base_title, slug)
+            if want_year and want_year in u:
+                sc += 0.05
+            return sc
+        urls = sorted(dict.fromkeys(urls), key=_slug_score, reverse=True)
         best = {"title": base_title, "url": urls[0], "image": "", "proxy_image": ""}
         best_q = base_title
-        best_score = 0.8
+        best_score = max(0.8, _slug_score(urls[0]))
     cached = _HOMIE_DETAILS.get(best["url"])
     if cached is not None and time.time() - cached["at"] < HOMIE_CACHE_SECONDS:
         return cached["data"]
@@ -1865,22 +1881,20 @@ def _fetch_web_page(url: str) -> str:
 
 
 TRUSTED_POSTER_HOSTS = (
-    "imdb.com", "m.media-amazon.com", "letterboxd.com",
-    "reddit.com", "i.redd.it", "themoviedb.org", "wikipedia.org",
+    "imdb.com", "m.media-amazon.com", "media-amazon.com",
+    "letterboxd.com", "ltrbxd.com", "a.ltrbxd.com",
+    "reddit.com", "i.redd.it", "preview.redd.it", "external-preview.redd.it",
+    "themoviedb.org", "image.tmdb.org", "wikipedia.org", "upload.wikimedia.org",
 )
+BLOCKED_POSTER_HOSTS = ("gettyimages.", "solidbackgrounds.", "shutterstock.", "alamy.", "pinterest.", "facebook.", "fbcdn.")
 
 
 def poster_relevant(image_url: str, title: str) -> bool:
-    """Reject generic web images; keep movie-site images or title-matched URLs."""
+    """Reject generic web images; keep only trusted movie poster sources."""
     low = str(image_url or "").lower()
-    if any(host in low for host in TRUSTED_POSTER_HOSTS):
-        return True
-    stop = {"the", "movie", "film", "poster", "full", "hd", "watch", "download"}
-    words = [
-        w for w in re.findall(r"[a-z0-9]{3,}", str(title or "").lower())
-        if w not in stop
-    ]
-    return bool(words) and all(w in low for w in words)
+    if any(host in low for host in BLOCKED_POSTER_HOSTS):
+        return False
+    return any(host in low for host in TRUSTED_POSTER_HOSTS)
 
 
 def valid_poster_bytes(data: bytes) -> bool:
@@ -1896,14 +1910,102 @@ def valid_poster_bytes(data: bytes) -> bool:
         return True
 
 
-async def web_poster_search(title: str, year: str = ""):
-    """Find a poster by web image search. Returns (url, bytes) or None.
+def _imdb_poster_candidates(title: str, year: str = ""):
+    base = clean_movie_title(title, keep_year=False) or title
+    use_year = str(year or "").strip()
+    url = "https://v3.sg.media-imdb.com/suggestion/s/" + quote_plus(base.lower()) + ".json"
+    try:
+        res = requests.get(url, timeout=20, headers={"User-Agent": "Mozilla/5.0"})
+        if res.status_code != 200:
+            return []
+    except Exception:
+        return []
+    try:
+        rows = (res.json() or {}).get("d") or []
+    except Exception:
+        return []
+    out = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        name = str(row.get("l") or "")
+        row_year = str(row.get("y") or "")
+        img = ((row.get("i") or {}).get("imageUrl") or "")
+        if not img:
+            continue
+        score = difflib.SequenceMatcher(None, match_key(base), match_key(name)).ratio()
+        if use_year and row_year == use_year:
+            score += 0.15
+        elif use_year and row_year and row_year != use_year:
+            score -= 0.1
+        out.append((score, img))
+    out.sort(key=lambda x: x[0], reverse=True)
+    return [u for _, u in out[:4] if isinstance(u, str) and u.startswith("http")]
 
-    Google Images is tried first; Google serves a script-only page to servers,
-    so a Bing image search through the Jina reader is used as the fallback that
-    actually returns usable image links. Downloaded bytes are returned so the
-    caller does not fetch the same image twice.
-    """
+
+def _letterboxd_poster_candidates(title: str, year: str = ""):
+    base = clean_movie_title(title, keep_year=False) or title
+    query = (base + (" " + str(year).strip() if year else "")).strip()
+    try:
+        res = requests.get("https://letterboxd.com/search/" + quote_plus(query) + "/",
+                           timeout=20, headers={"User-Agent": "Mozilla/5.0"})
+        if res.status_code != 200:
+            return []
+        html = res.text or ""
+    except Exception:
+        return []
+    film_urls = []
+    for u in re.findall(r'href="(/film/[^"/]+/)"', html):
+        full = "https://letterboxd.com" + u
+        if full not in film_urls:
+            film_urls.append(full)
+    out = []
+    for film_url in film_urls[:4]:
+        try:
+            page = requests.get(film_url, timeout=20, headers={"User-Agent": "Mozilla/5.0"}).text
+        except Exception:
+            continue
+        m = re.search(r'<meta[^>]+property="og:image"[^>]+content="([^"]+)"', page or "", re.I)
+        if not m:
+            m = re.search(r'<meta[^>]+content="([^"]+)"[^>]+property="og:image"', page or "", re.I)
+        if m:
+            img = _clean_web_image_url(m.group(1))
+            if img.startswith("http"):
+                out.append(img)
+    return out
+
+
+def _reddit_poster_candidates(title: str, year: str = ""):
+    base = clean_movie_title(title, keep_year=False) or title
+    q = (base + (" " + str(year).strip() if year else "") + " movie poster").strip()
+    url = "https://www.reddit.com/search.json?q=" + quote_plus(q) + "&limit=10&sort=relevance&t=all"
+    try:
+        res = requests.get(url, timeout=20, headers={"User-Agent": "Mozilla/5.0"})
+        if res.status_code != 200:
+            return []
+        data = res.json() or {}
+    except Exception:
+        return []
+    out = []
+    for child in ((data.get("data") or {}).get("children") or []):
+        row = (child or {}).get("data") or {}
+        for key in ("url_overridden_by_dest", "url"):
+            img = str(row.get(key) or "")
+            if img.lower().startswith("http") and any(img.lower().split("?")[0].endswith(ext) for ext in (".jpg", ".jpeg", ".png", ".webp")):
+                if "i.redd.it" in img.lower() or "preview.redd.it" in img.lower():
+                    out.append(img)
+        preview = (((row.get("preview") or {}).get("images") or [{}])[0].get("source") or {}).get("url")
+        if preview:
+            out.append(_clean_web_image_url(preview))
+    dedup = []
+    for u in out:
+        if u and u not in dedup:
+            dedup.append(u)
+    return dedup[:6]
+
+
+async def web_poster_search(title: str, year: str = ""):
+    """Find a movie poster from IMDb/Letterboxd/Reddit, then TMDB fallback elsewhere."""
     if not WEB_POSTER_SEARCH or not title:
         return None
     key = (str(year or ""), match_key(title))
@@ -1914,38 +2016,29 @@ async def web_poster_search(title: str, year: str = ""):
     base, found_year = title_and_year(title)
     use_year = str(year or found_year or "").strip()
     simple = clean_movie_title(title, keep_year=False) or base
-    very_simple = " ".join(simple.split()[:3]).strip() or simple
-    queries = []
-    for name in dict.fromkeys((simple, very_simple)):
-        if not name:
-            continue
-        y = (name + " " + use_year).strip() if use_year else name
-        queries.extend((
-            "site:imdb.com/title " + y + " poster",
-            "site:letterboxd.com/film " + y + " poster",
-            "site:reddit.com " + y + " poster",
-        ))
-
     data = None
-    for query in queries[:8]:
-        gurl = "https://www.google.com/search?tbm=isch&hl=en&q=" + quote_plus(query)
-        burl = JINA_PREFIX + "https://www.bing.com/images/search?q=" + quote_plus(query)
-        rurl = JINA_PREFIX + "https://www.reddit.com/search/?q=" + quote_plus(query)
-        for page_url in (gurl, rurl, burl):
-            html = await asyncio.to_thread(_fetch_web_page, page_url)
-            for image_url in _web_image_urls(html):
-                try:
-                    image_data = await asyncio.to_thread(download_image, image_url)
-                except Exception:
-                    continue
-                if not poster_relevant(image_url, simple):
-                    continue
-                if not valid_poster_bytes(image_data):
-                    continue
-                data = {"url": image_url, "data": image_data, "source": page_url}
-                break
-            if data:
-                break
+
+    # 1) Direct trusted sources (IMDB / Letterboxd / Reddit) — no random Google images.
+    for source_name, getter in (
+        ("imdb", _imdb_poster_candidates),
+        ("letterboxd", _letterboxd_poster_candidates),
+        ("reddit", _reddit_poster_candidates),
+    ):
+        try:
+            candidates = await asyncio.to_thread(getter, simple, use_year)
+        except Exception:
+            candidates = []
+        for image_url in candidates:
+            try:
+                image_data = await asyncio.to_thread(download_image, image_url)
+            except Exception:
+                continue
+            if not poster_relevant(image_url, simple):
+                continue
+            if not valid_poster_bytes(image_data):
+                continue
+            data = {"url": image_url, "data": image_data, "source": source_name}
+            break
         if data:
             break
 
