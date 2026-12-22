@@ -14,7 +14,7 @@ movie file name, HomieTV title or TMDB title), never the localized Burmese
 source caption. Posters are searched on the web by title and year (Google,
 with a Bing image-search fallback) instead of TMDB, then the HomieTV movie
 catalog; the source post's own photo is only kept as the last resort. TMDB is
-still consulted for the English title and synopsis, never for the poster. Synopses are searched on HomieTV first, then TMDB, then the source
+still consulted for the English title and synopsis, never for the poster. Synopses are searched on HomieTV first, then TMDB, then IMDb/Google, then the source
 caption, and the result is written in Burmese. The video always comes from the
 source post, and ad/trailer/sample clips are never forwarded in place of the movie.
 Video thumbnails are never used as posters. Series are skipped. Every invite
@@ -305,7 +305,10 @@ RELEASE_TAG_RE = re.compile(
     r"\b(?:480p|720p|1080p|2160p|4k|webrip|web[\s.\-]?dl|bluray|b[dr]rip|hdrip|hdtc|dvdrip|cam|ts|hc|"
     r"x264|x265|h\.?264|h\.?265|hevc|av1|aac|ddp?\d(?:\.\d)?|dts|truehd|atmos|"
     r"amzn|nf|snxt|yts|mx|homie|dudu|dtr|edit|remux|multi|dual(?:\s*audio)?|"
-    r"esub(?:s)?|m(?:sub)?s?|hc[-\s]?esub|10bit|8bit|repack|proper|extended|uncut)\b",
+    r"esub(?:s)?|m(?:sub)?s?|hc[-\s]?esub|10bit|8bit|repack|proper|extended|uncut|"
+    r"criterion(?:\s+collection)?|(?:special|collector'?s?|deluxe|limited|signature)\s+edition|"
+    r"(?:director'?s?|extended|theatrical|alternate)\s+cut|remaster(?:ed)?|"
+    r"(?:4k\s+)?restoration|restored|anniversary\s+edition|imax)\b",
     re.I,
 )
 
@@ -1661,6 +1664,24 @@ def _homietv_queries(title: str):
     return out[:5]
 
 
+_HOMIE_URL_RE = re.compile(
+    r"https?://(?:www\.)?homietv\.com/movie/[A-Za-z0-9._~:/?#@!$&'()*+,;=%-]+", re.I
+)
+
+
+def _homie_urls_from_page(page: str):
+    found = _HOMIE_URL_RE.findall(page or "")
+    found += re.findall(r'href="(/movie/[^"]+)"', page or "")
+    out = []
+    for u in found:
+        if u.startswith("/"):
+            u = "https://www.homietv.com" + u
+        u = u.rstrip(".,);\"'")
+        if "/movie/" in u and u not in out:
+            out.append(u)
+    return out
+
+
 async def homietv_movie(title: str):
     if not title:
         return None
@@ -1679,68 +1700,15 @@ async def homietv_movie(title: str):
             best, best_q, best_score = cand, q, score
             break
     if not best or best_score < 0.58:
-        # Catalog miss: try DDG/web lookup for exact HomieTV /movie/ URL.
+        # Catalog miss: search HomieTV by name via web engines, trying each
+        # strategy until a genuinely matching /movie/ page is found.
         base_title = clean_movie_title(title, keep_year=False) or title
         want_year = str(movie_year(title) or "")
-        urls = []
-        # 1) HomieTV search page (via jina) - only keep good slug matches.
-        for search_url in (
-            JINA_PREFIX + "https://www.homietv.com/search?q=" + quote_plus(base_title),
-            "https://www.homietv.com/search?q=" + quote_plus(base_title),
-        ):
-            page = await asyncio.to_thread(_fetch_web_page, search_url)
-            found = re.findall(r"https?://www\.homietv\.com/movie/[A-Za-z0-9._~:/?#@!$&'()*+,;=%-]+", page or "")
-            found += re.findall(r'href="(/movie/[^"]+)"', page or "")
-            for u in found:
-                if u.startswith('/'):
-                    u = "https://www.homietv.com" + u
-                u = u.rstrip(".,);\"'")
-                if '/movie/' in u and u not in urls:
-                    urls.append(u)
-            if urls:
-                break
-        # 2) DDG HTML search for site-specific movie page.
-        if not urls:
-            sq = f'site:www.homietv.com/movie "{base_title}" {want_year}'.strip()
-            try:
-                r = await asyncio.to_thread(
-                    requests.post, "https://html.duckduckgo.com/html/",
-                    data={"q": sq}, timeout=20,
-                    headers={"User-Agent": "Mozilla/5.0"})
-                page = r.text if getattr(r, "status_code", 0) == 200 else ""
-            except Exception:
-                page = ""
-            for m in re.findall(r'uddg=([^&"]+)', page or ""):
-                u = unquote(m).rstrip(".,);\"'")
-                if "homietv.com/movie/" in u and u not in urls:
-                    urls.append(u)
-            for u in re.findall(r"https?://www\.homietv\.com/movie/[A-Za-z0-9._~:/?#@!$&'()*+,;=%-]+", page or ""):
-                u = u.rstrip(".,);\"'")
-                if u not in urls:
-                    urls.append(u)
-        # 3) Bing search fallback.
-        if not urls:
-            sq = f'site:www.homietv.com/movie "{base_title}" {want_year}'.strip()
-            for search_url in (
-                JINA_PREFIX + "https://www.bing.com/search?q=" + quote_plus(sq),
-                "https://www.bing.com/search?q=" + quote_plus(sq),
-            ):
-                page = await asyncio.to_thread(_fetch_web_page, search_url)
-                for u in re.findall(r"https?://www\.homietv\.com/movie/[A-Za-z0-9._~:/?#@!$&'()*+,;=%-]+", page or ""):
-                    u = u.rstrip(".,);\"'")
-                    if u not in urls:
-                        urls.append(u)
-                if urls:
-                    break
-        # Verified direct HomieTV /movie/ pages for titles missing from the catalog.
         verified_urls = {
             "black gold": "https://www.homietv.com/movie/black-gold-m2ofy5vt",
         }
         verified_url = verified_urls.get(base_title.strip().lower())
-        if verified_url:
-            urls = [verified_url]
-        if not urls:
-            return None
+
         def _slug_score(u):
             slug = u.rsplit('/', 1)[-1].lower()
             slug = re.sub(r'-[a-z0-9]{6,}$', '', slug).replace('-', ' ')
@@ -1748,9 +1716,61 @@ async def homietv_movie(title: str):
             if want_year and want_year in slug:
                 sc += 0.05
             return sc
+
+        if verified_url:
+            urls = [verified_url]
+        else:
+            urls = []
+            sq = f'site:www.homietv.com/movie "{base_title}" {want_year}'.strip()
+
+            def _best_url(found):
+                ranked = sorted(dict.fromkeys(found), key=_slug_score, reverse=True)
+                if not ranked:
+                    return "", 0.0
+                return ranked[0], _slug_score(ranked[0])
+
+            strategies = (
+                # 1) Google / Bing (via Jina reader) — indexed HomieTV pages.
+                lambda: (JINA_PREFIX + "https://www.google.com/search?q=" + quote_plus(sq),
+                         JINA_PREFIX + "https://www.bing.com/search?q=" + quote_plus(sq),
+                         "https://www.bing.com/search?q=" + quote_plus(sq)),
+                # 2) DDG HTML search for site-specific movie page.
+                lambda: (),
+                # 3) HomieTV's own search page (JS-rendered; often generic).
+                lambda: (JINA_PREFIX + "https://www.homietv.com/search?q=" + quote_plus(base_title),
+                         "https://www.homietv.com/search?q=" + quote_plus(base_title)),
+            )
+            chosen = ""
+            top_score = 0.0
+            for index, make_urls in enumerate(strategies):
+                found = []
+                if index == 1:
+                    try:
+                        r = await asyncio.to_thread(
+                            requests.post, "https://html.duckduckgo.com/html/",
+                            data={"q": sq}, timeout=20,
+                            headers={"User-Agent": "Mozilla/5.0"})
+                        page = r.text if getattr(r, "status_code", 0) == 200 else ""
+                    except Exception:
+                        page = ""
+                    for m in re.findall(r'uddg=([^&"]+)', page or ""):
+                        u = unquote(m).rstrip(".,);\"'")
+                        if "homietv.com/movie/" in u and u not in found:
+                            found.append(u)
+                    found.extend(_homie_urls_from_page(page))
+                else:
+                    for search_url in make_urls():
+                        page = await asyncio.to_thread(_fetch_web_page, search_url)
+                        found.extend(_homie_urls_from_page(page))
+                chosen, top_score = _best_url(found)
+                if chosen and top_score >= 0.62:
+                    break
+            # Reject wrong pages (prevents bad matches like Black Gold -> unrelated movie).
+            if top_score < 0.62:
+                return None
+            urls = [chosen]
         urls = sorted(dict.fromkeys(urls), key=_slug_score, reverse=True)
         top_score = _slug_score(urls[0]) if urls else 0.0
-        # Reject wrong pages (prevents bad matches like Black Gold -> unrelated movie).
         if top_score < 0.62:
             return None
         best = {"title": base_title, "url": urls[0], "image": "", "proxy_image": ""}
@@ -1979,10 +1999,12 @@ def _imdb_poster_candidates(title: str, year: str = ""):
         if not img:
             continue
         score = difflib.SequenceMatcher(None, match_key(base), match_key(name)).ratio()
+        if score < 0.62:
+            continue
         if use_year and row_year == use_year:
             score += 0.15
         elif use_year and row_year and row_year != use_year:
-            score -= 0.1
+            continue
         out.append((score, img))
     out.sort(key=lambda x: x[0], reverse=True)
     return [u for _, u in out[:4] if isinstance(u, str) and u.startswith("http")]
@@ -2310,8 +2332,88 @@ async def translate_synopsis(text: str) -> str:
     return text
 
 
+def _imdb_title_row(title: str, year: str = ""):
+    """Return the best matching IMDb suggestion row (title, id, year)."""
+    base = clean_movie_title(title, keep_year=False) or title
+    if not base or has_burmese(base):
+        return None
+    url = "https://v3.sg.media-imdb.com/suggestion/s/" + quote_plus(base.lower()) + ".json"
+    try:
+        res = requests.get(url, timeout=15, headers={"User-Agent": "Mozilla/5.0"})
+        if res.status_code != 200:
+            return None
+        rows = (res.json() or {}).get("d") or []
+    except Exception:
+        return None
+    best = None
+    for row in rows:
+        if not isinstance(row, dict) or not str(row.get("id") or "").startswith("tt"):
+            continue
+        name = str(row.get("l") or "")
+        row_year = str(row.get("y") or "")
+        score = difflib.SequenceMatcher(None, match_key(base), match_key(name)).ratio()
+        if score < 0.68:
+            continue
+        if year and row_year and row_year != year:
+            continue
+        if best is None or score > best[0]:
+            best = (score, name, str(row["id"]), row_year)
+    return best
+
+
+def _web_synopsis(title: str) -> str:
+    """Find an English movie plot from IMDb/Wikipedia/Bing when HomieTV+TMDB miss."""
+    base, year = title_and_year(title)
+    base = clean_movie_title(base, keep_year=False) or base
+    if not base or has_burmese(base):
+        return ""
+    imdb = _imdb_title_row(base, year)
+    if imdb and imdb[1]:
+        base = imdb[1]
+    want_key = match_key(base)
+
+    # 1) Wikipedia REST summary (clean, factual plot summary).
+    for page_title in (base, base + " (film)"):
+        url = "https://en.wikipedia.org/api/rest_v1/page/summary/" + quote_plus(page_title.replace(" ", "_"))
+        text = fetch_page_text(url)
+        idx = (text or "").find("{")
+        if idx < 0:
+            continue
+        try:
+            data = json.loads(text[idx:])
+        except Exception:
+            continue
+        extract = str(data.get("extract") or "").strip()
+        canonical = str(data.get("title") or "")
+        if len(extract) < 60:
+            continue
+        if difflib.SequenceMatcher(None, want_key, match_key(canonical)).ratio() < 0.62:
+            continue
+        if year and year not in extract:
+            continue
+        return clean_synopsis(extract, title)
+
+    # 2) Bing web search (via Jina reader) for a plot/synopsis snippet.
+    sq = f'"{base}" {year} movie plot synopsis'.strip()
+    page = fetch_page_text(JINA_PREFIX + "https://www.bing.com/search?q=" + quote_plus(sq))
+    bad = ("reviews", "ratings", "trailers", "stay updated", "watch ", "join ", "tickets")
+    for line in (page or "").splitlines():
+        line = re.sub(r"^[\s*\-\d.]+", "", line).strip()
+        if len(line) < 80 or line.startswith(("Title:", "URL Source:", "Markdown Content:", "#", "[")):
+            continue
+        low = line.lower()
+        if any(m in low for m in bad):
+            continue
+        if difflib.SequenceMatcher(None, want_key, match_key(line[:120])).ratio() < 0.30:
+            continue
+        if year and year not in line:
+            continue
+        return clean_synopsis(line, title)
+    return ""
+
+
 async def resolve_synopsis(client, title: str, source_synopsis: str, prefer_tmdb_syn: bool = False):
-    """HomieTV first, then TMDB, then the source caption; output is Burmese."""
+    """HomieTV → TMDB → IMDb/Google → source caption; output is Burmese."""
     syn = clean_synopsis(source_synopsis, title)
     log("ဇာတ်ညွှန်း HomieTV မှာ ရှာပါမယ်")
     try:
@@ -2331,8 +2433,17 @@ async def resolve_synopsis(client, title: str, source_synopsis: str, prefer_tmdb
     if len(found) >= 40:
         return await translate_synopsis(found), "tmdb"
 
+    log("TMDB မှာလည်း မရ — IMDb/Google ကနေ ဆက်ရှာပါမယ်")
+    try:
+        found = await asyncio.to_thread(_web_synopsis, title)
+    except Exception as exc:
+        log("web synopsis lookup error: " + safe_err(exc))
+        found = ""
+    if len(found) >= 40:
+        return await translate_synopsis(found), "web"
+
     if len(syn) >= 40:
-        log("TMDB မှာလည်း မရ — မူရင်း caption ကနေ ယူပါမယ်")
+        log("IMDb/Google မှာလည်း မရ — မူရင်း caption ကနေ ယူပါမယ်")
         return await translate_synopsis(syn), "source"
     return "", "none"
 
