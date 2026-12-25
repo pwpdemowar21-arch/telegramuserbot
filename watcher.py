@@ -1556,12 +1556,22 @@ _HOMIE_DETAILS = {}
 
 def fetch_page_text(url: str) -> str:
     # homietv.com blocks/times out from the server, so try the Jina reader
-    # proxy first (a 25s dead connect attempt per fetch was the main reason
-    # a full scan could not finish in 10 minutes).
-    candidates = (JINA_PREFIX + url, url)
+    # proxy first for HomieTV URLs (a 25s dead connect attempt per fetch was
+    # the main reason a full scan could not finish in 10 minutes).
+    # r.jina.ai returns a Cloudflare 403 ("Just a moment...") when a
+    # browser-like User-Agent is sent, so never pass HTTP_UA to Jina.
+    if url.startswith(JINA_PREFIX):
+        candidates = (url,)
+    elif "homietv.com" in url.lower():
+        candidates = (JINA_PREFIX + url, url)
+    else:
+        candidates = (url, JINA_PREFIX + url)
     for candidate in candidates:
         try:
-            res = requests.get(candidate, timeout=20, headers=HTTP_UA)
+            kwargs = {"timeout": 20}
+            if not candidate.startswith(JINA_PREFIX):
+                kwargs["headers"] = HTTP_UA
+            res = requests.get(candidate, **kwargs)
             if res.status_code == 200 and len(res.text) > 500:
                 return res.text
         except Exception:
@@ -1934,12 +1944,14 @@ def _web_image_urls(html: str):
 
 def _fetch_web_page(url: str) -> str:
     try:
-        res = requests.get(
-            url, timeout=35,
-            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                                   "AppleWebKit/537.36 (KHTML, like Gecko) "
-                                   "Chrome/122 Safari/537.36"},
-        )
+        kwargs = {"timeout": 35}
+        if not url.startswith(JINA_PREFIX):
+            kwargs["headers"] = {
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                              "AppleWebKit/537.36 (KHTML, like Gecko) "
+                              "Chrome/122 Safari/537.36"
+            }
+        res = requests.get(url, **kwargs)
         return res.text if res.status_code == 200 else ""
     except Exception:
         return ""
