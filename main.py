@@ -47,7 +47,7 @@ DB_PEER_HASH = os.environ.get("DB_PEER_HASH", "").strip()
 DB_PEER_HASH_FILE = os.path.join(
     tempfile.gettempdir(), "db_peer_hash.txt"
 )
-BOT_VERSION = "v31"
+BOT_VERSION = "v32"
 _watch_lock = asyncio.Lock()
 MMT = timezone(timedelta(hours=6, minutes=30), name="MMT")
 POSTERFIX_CHANNEL = os.environ.get("POSTERFIX_CHANNEL", "-1003753299714").strip()
@@ -1385,6 +1385,9 @@ HELP_TEXT = (
     "🔑 /hash <access_hash> - DB channel access_hash ထည့်ရန်\n"
     "🎬 /watch - ဇာတ်ကားစောင့်ကြည့်စစ်ဆေးမှု ချက်ချင်းလုပ်ရန်\n"
     "🧪 /watchdry - ဘာမှ မပို့ဘဲ ဆုံးဖြတ်ချက်ကိုသာ ကြည့်ရန်\n"
+    "➕ /addwatch <@username|link> [backfill] - စောင့်ကြည့်ချန်နယ် ထည့်ရန်\n"
+    "➖ /delwatch <နံပါတ်> - bot ကနေ ထည့်ထားတဲ့ ချန်နယ် ဖယ်ရန်\n"
+    "📋 /watchsrc - စောင့်ကြည့်နေတဲ့ ချန်နယ်စာရင်း ကြည့်ရန်\n"
     "🔐 /watchqr - QR scan ဖြင့် Watcher session အသစ်ထုတ်ရန်\n"
     "📲 /watchlogin <phone> - SMS code ဖြင့် session ထုတ်ရန်\n"
     "📸 /posterfix [from] [to] [live] - TMDB poster ဖြင့် post ပုံဟောင်းများ အစားထိုးရန်"
@@ -1613,6 +1616,61 @@ def pending_receipt(pending):
     return "\n".join(lines), summary or "📝 ဇာတ်ညွှန်း ×0"
 
 
+async def dm_watchsrc(message: Message):
+    """List watched channels (env base + bot-added extras)."""
+    try:
+        import watcher
+        base, extras = watcher.watch_sources_info()
+    except Exception as exc:
+        await message.reply_text("⚠️ watcher module မရနိုင်ပါ: " + type(exc).__name__)
+        return
+    lines = ["📋 စောင့်ကြည့်နေတဲ့ ချန်နယ်စာရင်း:", ""]
+    for i, s in enumerate(base, 1):
+        lines.append(f"{i}. {s} (env)")
+    if extras:
+        lines.append("")
+        lines.append("Bot ကနေ ထည့်ထားတာ (/delwatch <နံပါတ်> နဲ့ ဖယ်နိုင်):")
+        for i, it in enumerate(extras, 1):
+            tag = " [backfill]" if it.get("backfill") else ""
+            lines.append(f"  {i}. {it['source']}{tag}")
+    else:
+        lines.append("")
+        lines.append("Bot ကနေ ထည့်ထားတာ: မရှိသေးပါ (/addwatch နဲ့ ထည့်ပါ)")
+    await message.reply_text("\n".join(lines))
+
+
+async def dm_addwatch(message: Message, arg: str):
+    """Add a channel to watcher sources from the bot DM."""
+    parts = (arg or "").strip().split()
+    if not parts:
+        await message.reply_text(
+            "📌 **/addwatch <@username | https://t.me/+...> [backfill]**\n\n"
+            "ချန်နယ်ကို စောင့်ကြည့်စာရင်းထဲ ထည့်ပေးမယ်။\n"
+            "အဟောင်းပို့စ်တွေပါ ပြန်ဆွဲချင်ရင် နောက်ဆုံးမှာ `backfill` ထည့်ပါ။"
+        )
+        return
+    raw = parts[0]
+    backfill = any(p.lower() == "backfill" for p in parts[1:])
+    try:
+        import watcher
+        ok, msg = watcher.add_watch_source(raw, backfill=backfill)
+    except Exception as exc:
+        await message.reply_text("⚠️ ထည့်လို့မရပါ: " + type(exc).__name__)
+        return
+    await message.reply_text(("✅ " if ok else "⚠️ ") + msg)
+
+
+async def dm_delwatch(message: Message, arg: str):
+    """Remove a bot-added channel by its /watchsrc number."""
+    try:
+        import watcher
+        ok, msg = watcher.remove_watch_source((arg or "").strip())
+    except Exception as exc:
+        await message.reply_text("⚠️ ဖယ်လို့မရပါ: " + type(exc).__name__)
+        return
+    await message.reply_text(("✅ " if ok else "⚠️ ") + msg)
+
+
 @app.on_message(filters.private)
 async def dm_router(_, message: Message):
     if ALLOWED_USERS and (not message.from_user or message.from_user.id not in ALLOWED_USERS):
@@ -1687,6 +1745,15 @@ async def dm_router(_, message: Message):
             await message.reply_text("🔄 စစ်ဆေးနေပါပြီ...")
             ok, msg = await run_watch_scan(dry_run=True, timeout=1800)
             await message.reply_text(("✅ " if ok else "⚠️ ") + msg)
+            return
+        if cmd in ("addwatch", "watchadd"):
+            await dm_addwatch(message, arg)
+            return
+        if cmd in ("delwatch", "watchdel"):
+            await dm_delwatch(message, arg)
+            return
+        if cmd in ("watchsrc", "watchsources", "watchlist"):
+            await dm_watchsrc(message)
             return
         if cmd == "posterfix":
             await run_posterfix(message, arg)
