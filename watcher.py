@@ -723,6 +723,144 @@ def _state_db():
     return _STATE_DB[0]
 
 
+# ---------- dynamic watch sources (managed by bot /addwatch) ----------
+WATCH_EXTRA_FILE = os.environ.get(
+    "WATCH_EXTRA_SOURCES_FILE", os.path.join(HERE, "watch_extra_sources.json")
+)
+BASE_SOURCES = list(SOURCES)
+BASE_BACKFILL_SOURCES = list(BACKFILL_SOURCES)
+
+
+def clean_watch_source(raw):
+    """Normalize a user-supplied channel username or invite link, or '' if invalid."""
+    text = str(raw or "").strip()
+    match = re.search(r"t\.me/(?:\+|joinchat/)([A-Za-z0-9_-]+)", text, re.I)
+    if match:
+        return "https://t.me/+" + match.group(1)
+    if re.search(r"t\.me/c/\d+", text, re.I):
+        return ""  # private numeric links need an access hash; use an invite link
+    match = re.search(r"(?:https?://)?(?:www\.)?t\.me/([A-Za-z][A-Za-z0-9_]{3,})/?", text, re.I)
+    if match:
+        return "@" + match.group(1)
+    match = re.fullmatch(r"@?([A-Za-z][A-Za-z0-9_]{3,})/?", text)
+    if match:
+        return "@" + match.group(1)
+    return ""
+
+
+def _extra_col():
+    db = _state_db()
+    if db is None:
+        return None
+    try:
+        return db["watch_extra_sources"]
+    except Exception:
+        return None
+
+
+def _load_extra_records():
+    col = _extra_col()
+    if col is not None:
+        try:
+            return [
+                {"source": d.get("source"), "backfill": bool(d.get("backfill"))}
+                for d in col.find().sort("_id", 1)
+                if d.get("source")
+            ]
+        except Exception:
+            pass
+    try:
+        with open(WATCH_EXTRA_FILE, encoding="utf-8") as fh:
+            data = json.load(fh)
+        items = data.get("sources", []) if isinstance(data, dict) else data
+        return [
+            {"source": it.get("source"), "backfill": bool(it.get("backfill"))}
+            for it in items if isinstance(it, dict) and it.get("source")
+        ]
+    except Exception:
+        return []
+
+
+def _save_extra_records(items):
+    col = _extra_col()
+    if col is not None:
+        try:
+            col.delete_many({})
+            if items:
+                col.insert_many([
+                    {"_id": _norm_source(it["source"]), "source": it["source"],
+                     "backfill": bool(it.get("backfill")),
+                     "added_at": datetime.now(MMT).isoformat()}
+                    for it in items
+                ])
+            return
+        except Exception:
+            pass
+    tmp = WATCH_EXTRA_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump({"sources": items}, fh, ensure_ascii=False, indent=2)
+    os.replace(tmp, WATCH_EXTRA_FILE)
+
+
+def refresh_watch_sources():
+    """Reload dynamic sources added via bot command; call before each scan."""
+    global SOURCES, BACKFILL_SOURCES, BACKFILL_LABELS
+    extras = _load_extra_records()
+    extra_sources = [it["source"] for it in extras]
+    SOURCES = list(dict.fromkeys(BASE_SOURCES + extra_sources))
+    dynamic_backfill = [it["source"] for it in extras if it.get("backfill")]
+    BACKFILL_SOURCES = list(dict.fromkeys(BASE_BACKFILL_SOURCES + dynamic_backfill))
+    BACKFILL_LABELS = {_norm_source(s) for s in BACKFILL_SOURCES}
+    return SOURCES
+
+
+def add_watch_source(raw, backfill=False):
+    """Add one channel to the runtime watch list. Returns (ok, message)."""
+    text = str(raw or "").strip()
+    if not text:
+        return False, "ချန်နယ်လင့် မပါပါ။ /addwatch @username လို့ ပို့ပါ။"
+    source = clean_watch_source(text)
+    if not source:
+        return False, "ချန်နယ်လင့် မမှန်ပါ။ `@username` သို့ `https://t.me/+...` invite link ပို့ပါ။"
+    key = _norm_source(source)
+    items = _load_extra_records()
+    if any(_norm_source(it["source"]) == key for it in items) or \
+       any(_norm_source(s) == key for s in BASE_SOURCES):
+        return False, f"ဒီချန်နယ်က စာရင်းထဲ ရှိပြီးသားပါ: {source}"
+    items.append({"source": source, "backfill": bool(backfill),
+                  "added_at": datetime.now(MMT).isoformat()})
+    _save_extra_records(items)
+    refresh_watch_sources()
+    mode = " (အဟောင်းပါ ပြန်ဆွဲ)" if backfill else ""
+    return True, f"✅ ထည့်ပြီးပါပြီ: {source}{mode} — နောက်တစ်ခေါက် /watch မှာ စောင့်ကြည့်မယ်။"
+
+
+def remove_watch_source(index):
+    """Remove one dynamically-added source by its 1-based number in /watchsrc."""
+    items = _load_extra_records()
+    if not items:
+        return False, "bot ကနေ ထည့်ထားတဲ့ ချန်နယ် မရှိသေးပါ။"
+    try:
+        idx = int(index) - 1
+    except (TypeError, ValueError):
+        return False, "နံပါတ်မှန်ပါ။ /watchsrc နဲ့ ကြည့်ပါ။"
+    if idx < 0 or idx >= len(items):
+        return False, "နံပါတ် မရှိပါ။ /watchsrc နဲ့ ကြည့်ပါ။"
+    removed = items.pop(idx)
+    _save_extra_records(items)
+    refresh_watch_sources()
+    return True, f"✅ ဖယ်လိုက်ပါပြီ: {removed['source']}"
+
+
+def watch_sources_info():
+    """Return (base_sources, dynamic_extras) for /watchsrc."""
+    refresh_watch_sources()
+    return list(BASE_SOURCES), _load_extra_records()
+
+
+refresh_watch_sources()
+
+
 class State:
     def __init__(self, path):
         self.path = path
@@ -2586,6 +2724,7 @@ async def publish_item(client, bot, item):
 # ---------------------------------------------------------------------------
 
 async def scan_once(client, state: State, dry_run: bool) -> None:
+    refresh_watch_sources()
     bot = await client.get_entity(TARGET_BOT)
     log("target bot: @" + str(getattr(bot, "username", TARGET_BOT)))
 
