@@ -47,7 +47,7 @@ DB_PEER_HASH = os.environ.get("DB_PEER_HASH", "").strip()
 DB_PEER_HASH_FILE = os.path.join(
     tempfile.gettempdir(), "db_peer_hash.txt"
 )
-BOT_VERSION = "v32"
+BOT_VERSION = "v33"
 _watch_lock = asyncio.Lock()
 MMT = timezone(timedelta(hours=6, minutes=30), name="MMT")
 POSTERFIX_CHANNEL = os.environ.get("POSTERFIX_CHANNEL", "-1003753299714").strip()
