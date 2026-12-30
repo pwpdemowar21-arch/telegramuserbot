@@ -14,9 +14,14 @@ movie file name, HomieTV title or TMDB title), never the localized Burmese
 source caption. Posters are searched on the web by title and year (Google,
 with a Bing image-search fallback) instead of TMDB, then the HomieTV movie
 catalog; the source post's own photo is only kept as the last resort. TMDB is
-still consulted for the English title and synopsis, never for the poster. Synopses are searched on HomieTV first, then TMDB, then IMDb/Google, then the source
-caption, and the result is written in Burmese. The video always comes from the
-source post, and ad/trailer/sample clips are never forwarded in place of the movie.
+still consulted for the English title and synopsis, never for the poster.
+Synopses prefer the source post's own caption or its "အညွှန်းဖတ်ရန်" link,
+then @Leo_Movie_Review_Channel, then HomieTV → TMDB → IMDb/Google, and the
+result is written in Burmese. Movies behind an invite link or a
+https://t.me/MMYoteShinYone_Bot?start=... deep link (which chains to
+@MMYoteShinYone2_Bot and a callback button) are fetched and forwarded to Saved
+Messages before publishing, so the 120-second auto-delete cannot lose them.
+Ad/trailer/sample clips are never forwarded in place of the movie.
 Video thumbnails are never used as posters. Series are skipped. Every invite
 link in a post is checked, and invite links found inside those channels are
 followed as well (bounded by MAX_INVITE_LINKS/INVITE_DEPTH), so a movie behind
@@ -37,6 +42,7 @@ import os
 import re
 import sys
 import time
+import unicodedata
 from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qs, quote, quote_plus, unquote, urlparse
 
@@ -45,6 +51,7 @@ from bs4 import BeautifulSoup
 from telethon import TelegramClient
 from telethon.errors import FloodWaitError, RPCError
 from telethon.sessions import StringSession
+from telethon.tl import functions
 from telethon.tl.functions.messages import ImportChatInviteRequest
 from telethon.tl.types import DocumentAttributeVideo, MessageService
 
@@ -82,9 +89,9 @@ try:
     ).replace(tzinfo=MMT)
 except Exception:
     SCAN_AFTER = datetime(2026, 11, 29, tzinfo=MMT)
-TARGET_SCAN_LIMIT = int(os.environ.get("TARGET_SCAN_LIMIT", "1200"))
+TARGET_SCAN_LIMIT = int(os.environ.get("TARGET_SCAN_LIMIT", "3000"))
 DM_SCAN_LIMIT = int(os.environ.get("DM_SCAN_LIMIT", "400"))
-SAVED_SCAN_LIMIT = int(os.environ.get("SAVED_SCAN_LIMIT", "200"))
+SAVED_SCAN_LIMIT = int(os.environ.get("SAVED_SCAN_LIMIT", "600"))
 INVITE_SCAN_LIMIT = int(os.environ.get("INVITE_SCAN_LIMIT", "200"))
 DELAY = float(os.environ.get("DELAY", "2.0"))
 CONFIRM_TIMEOUT = float(os.environ.get("CONFIRM_TIMEOUT", "420"))
@@ -167,9 +174,34 @@ def needs_homie(label: str) -> bool:
 # over the source post's own photo/caption.
 TMDB_PREFERRED_SOURCES = [
     s.strip().lower()
-    for s in os.environ.get("TMDB_PREFERRED_SOURCES", "@LCMC4U,@lcmc4u").split(",")
+    for s in os.environ.get("TMDB_PREFERRED_SOURCES", "").split(",")
     if s.strip()
 ]
+# Sources whose own post already carries both the movie link and synopsis.
+SELF_CONTAINED_SOURCES = [
+    s.strip().lower()
+    for s in os.environ.get(
+        "SELF_CONTAINED_SOURCES",
+        "@indiammsubzkar,@LCMC4U,@mwmainchannel007",
+    ).split(",")
+    if s.strip()
+]
+SYNOPSIS_CHANNELS = [
+    s.strip()
+    for s in os.environ.get(
+        "SYNOPSIS_CHANNELS", "@Leo_Movie_Review_Channel"
+    ).split(",")
+    if s.strip()
+]
+SYNOPSIS_CHANNEL_SCAN_LIMIT = int(os.environ.get("SYNOPSIS_CHANNEL_SCAN_LIMIT", "400"))
+SYNOPSIS_MIN_CHARS = int(os.environ.get("SYNOPSIS_MIN_CHARS", "80"))
+BOT_START_VIDEO_ENABLED = os.environ.get("BOT_START_VIDEO_ENABLED", "1").strip().lower() in ("1", "true", "yes", "on")
+BOT_START_TIMEOUT = float(os.environ.get("BOT_START_TIMEOUT", "20"))
+
+
+def is_self_contained(label: str) -> bool:
+    low = (label or "").lower().lstrip("@")
+    return any(low == s.lstrip("@") or s.lstrip("@") in low for s in SELF_CONTAINED_SOURCES)
 
 
 def prefer_tmdb(label: str) -> bool:
@@ -221,6 +253,19 @@ INVITE_RE = re.compile(
     r"(?:https?://)?t\.me/(?:\+|joinchat/)([A-Za-z0-9_-]+)"
 )
 DEEP_LINK_RE = re.compile(r"https?://t\.me/UwinzawnyuntBot\?start=[A-Za-z0-9_-]+", re.I)
+# Bot deep links that deliver a movie file (e.g. @indiammsubzkar posts).
+BOT_START_RE = re.compile(
+    r"(?:https?://)?(?:www\.)?t\.me/([A-Za-z][A-Za-z0-9_]{3,})\?start=([A-Za-z0-9_-]+)",
+    re.I,
+)
+TG_POST_LINK_RE = re.compile(
+    r"(?:https?://)?(?:www\.)?(?:t\.me|t\.imem\.me)/([A-Za-z][A-Za-z0-9_]{3,})/(\d+)",
+    re.I,
+)
+SYNOPSIS_MARKER_RE = re.compile(
+    r"(?:အညွှန်း|ဇာတ်ညွှန်း|ဇာတ်လမ်းအကျဉ်း)[^\n]{0,60}?ဖတ်ရန်",
+    re.I,
+)
 WEB_MOVIE_RE = re.compile(r"homietv\.com/movie/([A-Za-z0-9-]+)", re.I)
 
 MOVIE_MARKERS = (
@@ -278,8 +323,21 @@ def is_ad_text(text: str) -> bool:
 BURMESE_DIGITS = str.maketrans("၀၁၂၃၄၅၆၇၈၉", "0123456789")
 
 
+def source_english_title(text: str) -> str:
+    """English title at the start of a source caption, before the Burmese title."""
+    s = unicodedata.normalize("NFKC", text or "").strip()
+    if not s:
+        return ""
+    s = re.split(r"\s+[-–—]\s+|\s*\|\s*", s, maxsplit=1)[0].strip()
+    s = re.sub(r"^[^\w\u1000-\u109F]+", "", s, flags=re.UNICODE)
+    return s.strip(" -_:|")
+
+
 def norm_title(text: str) -> str:
-    lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
+    # NFKC folds math-bold/monospace Telegram characters (𝐀𝐍𝐓𝐎𝐍𝐘, 𝟐𝟎𝟐𝟒)
+    # back to ASCII so duplicate checks match clean channel titles.
+    text = unicodedata.normalize("NFKC", text or "")
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
     if not lines:
         return ""
     first = re.sub(r"^[^\w\u1000-\u109F]+", "", lines[0], flags=re.UNICODE)
@@ -425,6 +483,227 @@ def find_invite_links(caption: str):
 def find_invite_link(caption: str):
     links = find_invite_links(caption or "")
     return links[0] if links else None
+
+
+def find_synopsis_links(caption: str) -> list:
+    """Links placed right after an 'အညွှန်း...ဖတ်ရန်' marker.
+
+    The link may be on the same line or on one of the next two lines.
+    t.imem.me shortener links are converted to normal t.me links.
+    """
+    lines = (caption or "").splitlines()
+    links = []
+    seen = set()
+    for idx, line in enumerate(lines):
+        if not SYNOPSIS_MARKER_RE.search(line):
+            continue
+        for near in lines[idx:idx + 3]:
+            for match in TG_POST_LINK_RE.finditer(near):
+                url = "https://t.me/%s/%s" % (match.group(1), match.group(2))
+                if url not in seen:
+                    seen.add(url)
+                    links.append(url)
+            for match in INVITE_RE.finditer(near):
+                url = "https://t.me/+" + match.group(1)
+                if url not in seen:
+                    seen.add(url)
+                    links.append(url)
+        if links:
+            break
+    return links
+
+
+async def fetch_linked_synopsis(client, caption: str, title: str) -> str:
+    """Read the full synopsis behind an 'အညွှန်းဖတ်ရန်👇' link."""
+    links = find_synopsis_links(caption)
+    if not links:
+        return ""
+    best = ""
+    for url in links[:3]:
+        try:
+            match = TG_POST_LINK_RE.search(url)
+            if match:
+                peer = "@" + match.group(1)
+                msg_id = int(match.group(2))
+                got = await asyncio.wait_for(
+                    client.get_messages(peer, ids=[msg_id]), 20
+                )
+                text = next((m.message or "" for m in (got or []) if m), "")
+                cleaned = clean_synopsis(text, title)
+                if len(cleaned) > len(best):
+                    best = cleaned
+                continue
+            invite = INVITE_RE.search(url)
+            if invite:
+                peer = await asyncio.wait_for(open_peer(client, url), 25)
+                msgs = await asyncio.wait_for(
+                    client.get_messages(peer, limit=INVITE_SCAN_LIMIT), 25
+                )
+                want = match_key(title)
+                for msg in msgs or []:
+                    if not msg or not getattr(msg, "message", ""):
+                        continue
+                    key = match_key(msg.message)
+                    if not key or not (key == want or similar(key, want)):
+                        continue
+                    cleaned = clean_synopsis(msg.message, title)
+                    if len(cleaned) > len(best):
+                        best = cleaned
+        except Exception as exc:
+            log("အညွှန်းလင့် ဖတ်လို့မရပါ (%s): %s" % (url[:70], safe_err(exc)))
+    return best
+
+
+_SYN_CHANNEL_CACHE = {}
+
+
+async def synopsis_channel_index(client, channel: str):
+    """Cached title→synopsis index for synopsis-only channels."""
+    now = time.time()
+    cached = _SYN_CHANNEL_CACHE.get(channel)
+    if cached and now - cached["at"] < 1800:
+        return cached["rows"]
+    try:
+        peer = await client.get_entity(channel)
+        msgs = await client.get_messages(peer, limit=SYNOPSIS_CHANNEL_SCAN_LIMIT)
+    except Exception as exc:
+        log("ဇာတ်ညွှန်းချန်နယ် ဖတ်လို့မရပါ (%s): %s" % (channel, safe_err(exc)))
+        return cached["rows"] if cached else []
+    rows = []
+    for msg in msgs or []:
+        text = getattr(msg, "message", "") or ""
+        if not text.strip():
+            continue
+        rows.append((match_key(text), text_year(text.splitlines()[0]), text))
+    _SYN_CHANNEL_CACHE[channel] = {"at": now, "rows": rows}
+    log("ဇာတ်ညွှန်းချန်နယ် index: %s (%d posts)" % (channel, len(rows)))
+    return rows
+
+
+async def channel_synopsis_lookup(client, title: str, channel: str) -> str:
+    """Find a Burmese synopsis by movie title in a synopsis-only channel."""
+    want = match_key(title)
+    if not want:
+        return ""
+    rows = await synopsis_channel_index(client, channel)
+    want_year = text_year(title)
+    best = ""
+    for key, year, text in rows:
+        if not key:
+            continue
+        if want_year and year and year != want_year:
+            continue
+        if key != want and not similar(key, want) and not (
+            min(len(key), len(want)) >= 5 and (key in want or want in key)
+        ):
+            continue
+        cleaned = clean_synopsis(text, title)
+        if len(cleaned) > len(best):
+            best = cleaned
+    return best
+
+
+def _inline_button_data(reply):
+    """Return (start_urls, callback_datas) from a bot reply's inline buttons."""
+    starts, callbacks = [], []
+    markup = getattr(reply, "reply_markup", None)
+    for row in getattr(markup, "rows", None) or []:
+        for button in getattr(row, "buttons", None) or []:
+            btn_type = getattr(button, "type", None)
+            if hasattr(btn_type, "url") and btn_type.url:
+                found = BOT_START_RE.search(btn_type.url)
+                if found:
+                    starts.append((found.group(1).lower(), found.group(2)))
+            elif hasattr(btn_type, "data") and btn_type.data:
+                callbacks.append(btn_type.data)
+    return starts, callbacks
+
+
+async def _wait_reply_after(client, peer, after_id: int, timeout: float):
+    """Wait for the next incoming bot message after our /start."""
+    deadline = asyncio.get_running_loop().time() + timeout
+    while True:
+        try:
+            got = await client.get_messages(peer, min_id=after_id, limit=10)
+        except Exception as exc:
+            log("bot အကြောင်းပြန် စစ်လို့မရပါ: " + safe_err(exc))
+            return None
+        fresh = sorted(
+            (m for m in (got or []) if m and not getattr(m, "out", False) and m.id > after_id),
+            key=lambda m: m.id,
+        )
+        if fresh:
+            return fresh[-1]
+        if asyncio.get_running_loop().time() >= deadline:
+            return None
+        await asyncio.sleep(1.5)
+
+
+async def resolve_bot_start_video(client, caption: str):
+    """Follow t.me/<Bot>?start=<code> until the video file is obtained.
+
+    @indiammsubzkar posts end with https://t.me/MMYoteShinYone_Bot?start=CODE.
+    That bot returns a button to @MMYoteShinYone2_Bot?start=CODE, whose callback
+    button delivers the movie with a 120-second auto-delete. The video is
+    forwarded to Saved Messages immediately so it survives the scan.
+    Returns ([messages], entity, deep_link) or (None, None, reason).
+    """
+    match = BOT_START_RE.search(caption or "")
+    if not match:
+        return None, None, "bot start link မပါပါ"
+    first = (match.group(1).lower(), match.group(2))
+    queue = [first]
+    seen = set()
+    errors = []
+    for _hop in range(4):
+        if not queue:
+            break
+        username, code = queue.pop(0)
+        if (username, code) in seen:
+            continue
+        seen.add((username, code))
+        try:
+            bot = await client.get_entity("@" + username)
+            sent = await client.send_message(bot, "/start " + code)
+            reply = await _wait_reply_after(client, bot, sent.id, BOT_START_TIMEOUT)
+            if not reply:
+                errors.append("@%s ပြန်မလာပါ" % username)
+                continue
+            video = reply if is_likely_movie(reply) else None
+            starts, callbacks = _inline_button_data(reply)
+            if not video and callbacks:
+                try:
+                    await client(
+                        functions.messages.GetBotCallbackAnswerRequest(
+                            peer=bot, msg_id=reply.id, data=callbacks[0]
+                        )
+                    )
+                    after = await _wait_reply_after(client, bot, reply.id, BOT_START_TIMEOUT)
+                    if after and is_likely_movie(after):
+                        video = after
+                    elif after:
+                        reply = after
+                        starts, callbacks = _inline_button_data(after)
+                except Exception as exc:
+                    errors.append("callback failed: " + safe_err(exc))
+            if video:
+                # Forward right away: the delivering bot auto-deletes in 120s.
+                fwd = await client.forward_messages("me", video)
+                copies = fwd if isinstance(fwd, list) else [fwd]
+                copies = [m for m in copies if m and is_likely_movie(m)]
+                if copies:
+                    log("bot deep link ကနေ ဇာတ်ကားရပြီ (Saved Messages ထဲ ကူးထားပါပြီ): " + match.group(0))
+                    return copies, bot, match.group(0)
+                errors.append("forward to Saved Messages failed")
+            else:
+                for item in starts:
+                    if item not in seen:
+                        queue.append(item)
+                if not starts:
+                    errors.append("@%s မှာ ဗီဒီယို မတွေ့ပါ" % username)
+        except Exception as exc:
+            errors.append("@%s: %s" % (username, safe_err(exc)))
+    return None, None, " | ".join(errors[-3:]) or "bot deep link မှာ ဇာတ်ကား မရပါ"
 
 
 def invite_hash(link: str) -> str:
@@ -686,12 +965,15 @@ def clean_synopsis(text: str, title: str = "") -> str:
         if any(x in low for x in ("http", "t.me/", "@", "imdb", "rotten tomatoes",
                                   "rating", "subscribe", "join channel")):
             continue
-        if tkey and norm_title(line) == tkey:
+        if tkey and (
+            norm_title(line) == tkey
+            or (len(line) <= 120 and title and match_key(line) == match_key(title))
+        ):
             continue
         if set(line) <= set("=-_~*#• 0123456789။..!!"):
             continue
         lines.append(line)
-    return "\n".join(lines[:6])[:1200].strip()
+    return "\n".join(lines[:10])[:1500].strip()
 
 
 # ---------------------------------------------------------------------------
@@ -1340,7 +1622,28 @@ async def build_item(client, label: str, source_entity, group):
 
     resolved = False
     tme_error = ""
-    if tme_link and (source_is_homie or marker or not direct_videos):
+    post_link_override = ""
+    bot_start = BOT_START_RE.search(caption)
+    if (bot_start and BOT_START_VIDEO_ENABLED and not direct_videos):
+        copies, bot_entity, deep_link = await resolve_bot_start_video(client, caption)
+        if copies:
+            post_messages = copies
+            # Copies live in Saved Messages ("me"): forwarding from there works
+            # even after the delivering bot auto-deletes its 120s message.
+            post_entity = "me"
+            poster_entity = source_entity
+            post_link_override = deep_link
+            resolved = True
+            # The bot's own caption is promo text; the title comes from the
+            # source post (normalized to a clean English title).
+            display = source_english_title(source_display) or source_display
+            title_key = match_key(display) or match_key(caption)
+            match_title = display
+            log("   bot deep link title: " + display[:80])
+        else:
+            tme_error = deep_link or "bot deep link မရပါ"
+
+    if not resolved and tme_link and (source_is_homie or marker or not direct_videos):
         channel_id, msg_id = tme_link
         try:
             fetched = await client.get_messages(channel_id, ids=[msg_id])
@@ -1438,7 +1741,7 @@ async def build_item(client, label: str, source_entity, group):
         (m.message for m in post_messages if getattr(m, "message", "") and m.message.strip()),
         "",
     )
-    if linked_caption and linked_caption != caption:
+    if linked_caption and linked_caption != caption and not (bot_start and resolved):
         candidate_display = caption_title(linked_caption).strip()
         candidate_key = match_key(candidate_display) or match_key(linked_caption)
         if candidate_key and (
@@ -1450,7 +1753,7 @@ async def build_item(client, label: str, source_entity, group):
 
     file_display = movie_file_title(post_messages) or movie_file_title(group)
     numeric_title = bool(display) and bool(re.fullmatch(r"[\d\s]+", display))
-    if file_display and (
+    if file_display and not (bot_start and resolved) and (
         source_is_homie
         or not direct_videos
         or not display
@@ -1534,12 +1837,16 @@ async def build_item(client, label: str, source_entity, group):
         "label": label,
         "title": display[:4000],
         "synopsis": synopsis,
+        "source_caption": source_caption,
+        "source_display": source_display,
+        "post_link_override": post_link_override,
+        "self_contained": is_self_contained(label),
         "title_key": title_key,
         "alias_keys": alias_keys,
         "homie_title": clean_movie_title(file_display or display, keep_year=True) or (file_display or display),
         "movie_year": movie_year(post_messages) or movie_year(group),
         "watch_link": telegram_link(source_entity, watch_id),
-        "post_link": telegram_link(post_entity, post_id),
+        "post_link": post_link_override or telegram_link(post_entity, post_id),
         "post_entity": post_entity,
         "poster_entity": poster_entity,
         "poster_url": poster_url,
@@ -2562,9 +2869,33 @@ def _web_synopsis(title: str) -> str:
     return ""
 
 
-async def resolve_synopsis(client, title: str, source_synopsis: str, prefer_tmdb_syn: bool = False):
-    """HomieTV → TMDB → IMDb/Google → source caption; output is Burmese."""
+async def resolve_synopsis(client, title: str, source_synopsis: str,
+                           prefer_tmdb_syn: bool = False,
+                           source_caption: str = "", source_display: str = ""):
+    """Source → အညွှန်းဖတ်ရန် → Leo review → HomieTV → TMDB → web; Burmese."""
     syn = clean_synopsis(source_synopsis, title)
+
+    # 1) The source post may point to the full synopsis ("အညွှန်းဖတ်ရန်👇").
+    if source_caption:
+        linked = await fetch_linked_synopsis(
+            client, source_caption, source_display or title
+        )
+        if len(linked) >= SYNOPSIS_MIN_CHARS:
+            log("ဇာတ်ညွှန်း အညွှန်းဖတ်ရန် လင့်ကနေ ရပါတယ်")
+            return linked, "synopsis-link"
+
+    # 2) Source post already carries its own synopsis — no external lookup.
+    if len(syn) >= SYNOPSIS_MIN_CHARS and (has_burmese(syn) or len(syn) >= 120):
+        log("ဇာတ်ညွှန်း source post ထဲမှာပဲ ရှိပါတယ် — အပြင်မှာ မရှာတော့ဘူး")
+        return syn, "source"
+
+    # 3) Synopsis-only Telegram channels (e.g. @Leo_Movie_Review_Channel).
+    for channel in SYNOPSIS_CHANNELS:
+        found = await channel_synopsis_lookup(client, title, channel)
+        if len(found) >= SYNOPSIS_MIN_CHARS:
+            log("ဇာတ်ညွှန်း " + channel + " ကနေ ရပါတယ်")
+            return found, "telegram:" + channel
+
     log("ဇာတ်ညွှန်း HomieTV မှာ ရှာပါမယ်")
     try:
         found = await homietv_lookup(title)
@@ -2656,6 +2987,8 @@ async def publish_item(client, bot, item):
         synopsis, source = await resolve_synopsis(
             client, item["title"], item.get("synopsis", ""),
             prefer_tmdb_syn=bool(item.get("prefer_tmdb")),
+            source_caption=item.get("source_caption", ""),
+            source_display=item.get("source_display", ""),
         )
         caption = clean_movie_title(item.get("title", ""), keep_year=True) or item["title"]
         movie_year_value = str(item.get("movie_year") or "").strip()
@@ -2882,7 +3215,9 @@ async def scan_once(client, state: State, dry_run: bool) -> None:
                     state.mark(keys)
                 continue
 
-            if item.get("need_poster"):
+            if item.get("need_poster") and not (
+                item.get("self_contained") and item.get("poster_id")
+            ):
                 lookup_title = item.get("homie_title") or item["title"]
                 lookup_title = clean_movie_title(lookup_title, keep_year=True) or lookup_title
                 poster_set = False
